@@ -1,0 +1,11 @@
+<resources>
+    <style name="Theme.SmartLedger" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F3F9FF</item>
+        <item name="android:statusBarColor">#F3F9FF</item>
+        <item name="android:navigationBarColor">#F3F9FF</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#167DB6</item>
+    </style>
+</resources>
+

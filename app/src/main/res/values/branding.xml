@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Yuukachan</string>
+    <string name="notification_listener_name">Yuukachan 通知诊断</string>
+    <color name="launcher_background">#DECCF9</color>
+</resources>

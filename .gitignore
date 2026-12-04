@@ -1,0 +1,12 @@
+.gradle/
+.idea/
+local.properties
+**/build/
+/.android-toolchain/
+/.kotlin/
+/releases/
+/design/
+/ARTWORK.md
+/UI_IMPLEMENTATION.md
+*.jks
+*.keystore
