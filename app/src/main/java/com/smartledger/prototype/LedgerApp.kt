@@ -88,6 +88,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import com.smartledger.prototype.update.UpdatePrompt
+import com.smartledger.prototype.update.rememberUpdateController
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
@@ -231,6 +233,7 @@ internal fun LedgerApp(
         var importCommitting by remember { mutableStateOf(false) }
         var managingCategories by rememberSaveable { mutableStateOf<String?>(null) }
         var categoryTabDirection by rememberSaveable { mutableStateOf("EXPENSE") }
+        val updates = rememberUpdateController()
         val tabState = rememberSaveableStateHolder()
         val catalog = viewModel.categoryCatalog
         val ledgerCategories = (catalog as? CategoryCatalog.Ready)?.categories ?: defaultLedgerCategories()
@@ -425,6 +428,9 @@ internal fun LedgerApp(
                                 verticalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
                                 ClosureSettingsHeader()
+                                ClosureSettingsLink("检查更新", updates.status, "notification") {
+                                    updates.check(manual = true)
+                                }
                                 ClosureSettingsLink("支付识别与权限", "开关与诊断", "notification") {
                                     homeDetail = HomeDetail.PaymentPermissions
                                 }
@@ -448,6 +454,14 @@ internal fun LedgerApp(
                 }
             }
         }
+
+        UpdatePrompt(
+            controller = updates,
+            allowDialog = (page == Page.Home || page == Page.Settings) && homeDetail == null &&
+                managingCategories == null && unavailableFeature == null && viewModel.draft == null &&
+                !importCommitting && !confirmReset && !viewModel.resetting && !viewModel.saving &&
+                !viewModel.inboxCleaning && !wallet.saving,
+        )
 
         if (confirmReset || viewModel.resetting) {
             val resetting = viewModel.resetting

@@ -77,6 +77,13 @@ private val alipayReceiptTail = Regex("""(?:支付有礼|到店支付立减红�
 private val alipayReceiptMethod = Regex("""(?:交易方式|支付方式|付款方式|扣款方式)[ :]*(.*)""")
 private val huabeiReceiptMethods = setOf("花呗", "蚂蚁花呗", "花呗支付", "花呗分期", "蚂蚁花呗支付")
 private val alipayHeaderMarker = Regex("""^[✓✔√☑✅○●◯ ]+""")
+private val alipayIncomeStatus = Regex(
+    """(?:收款成功|已收到款项|(?:你|您)?已(?:成功)?收款)[!。:]?[ ]*((?:(?:$CHECKOUT_CURRENCY)[ ]*$CHECKOUT_NUMBER(?:[ ]*元)?|$CHECKOUT_NUMBER[ ]*元))?[.!。]?""",
+    RegexOption.IGNORE_CASE,
+)
+private val alipayIncomeAmount = checkoutField("收款金额|到账金额|实收金额|交易金额")
+private val alipayCreditedBalance = Regex("""(?:已转入|已存入)(?:支付宝|账户)?余额""")
+private val alipayUnsettledReceipt = Regex("""(?:待收款|待确认收款|收款中|收款失败|收款未成功|未收款|未到账|尚未到账)(?:$|[ :。!].*)""")
 
 private val rideDetailsHeadings = setOf("订单详情", "骑行订单详情", "骑行详情")
 private val rideOrderActions = Regex("""(?:费用申诉|车辆报修)(?:[ ]*(?:费用申诉|车辆报修))*""")
@@ -106,6 +113,7 @@ private data class CheckoutMatch(
     val amountConflict: Boolean = false,
     val stableReference: String? = null,
     val merchant: String = "",
+    val direction: String = "EXPENSE",
 )
 
 /**
@@ -128,13 +136,13 @@ internal fun classifyCheckoutScreen(
     val channel = PaymentSources.channel(packageName) ?: return null
     if (observedAtMillis <= 0) return null
     if (packageName == PaymentSources.WECHAT) {
-        return recognizeWeChatTransferReceipt(packageName, labels, observedAtMillis)
+        return recognizeWeChatPaymentPage(packageName, labels, observedAtMillis, occurrenceKey)
             ?.let { CheckoutObservation(it, CheckoutObservationKind.RESULT) }
     }
 
     val screen = normalizedScreen(labels)
     val match = if (packageName == ALIPAY_PACKAGE) {
-        matchAlipayHuabeiCheckout(screen)
+        matchAlipayCheckout(screen)
     } else {
         val expectedFunding = installmentFundingForSource(packageName) ?: return null
         val platformMatch = if (packageName == MEITUAN_PACKAGE) {
@@ -159,6 +167,7 @@ internal fun classifyCheckoutScreen(
             paidAtMillis = observedAtMillis,
             fingerprint = fingerprint,
             fundingHint = match.funding,
+            direction = match.direction,
             reviewRequired = match.amount == null,
             fromCheckoutScreen = true,
         ),
@@ -176,33 +185,63 @@ private fun normalizedScreen(labels: List<String>): List<String> =
         .take(MAX_CHECKOUT_LABELS)
         .toList()
 
-private fun matchAlipayHuabeiCheckout(screen: List<String>): CheckoutMatch? {
+private fun matchAlipayCheckout(screen: List<String>): CheckoutMatch? {
     val clean = screen.map { alipayHeaderMarker.replace(checkoutAffordance.replace(it, ""), "") }
-    val statusIndex = clean.take(PRIMARY_STATUS_LABELS).indexOfFirst(checkoutStatus::matches)
+    val statusIndex = clean.take(PRIMARY_STATUS_LABELS).indexOfFirst {
+        checkoutStatus.matches(it) || alipayIncomeStatus.matches(it)
+    }
     if (statusIndex < 0 || clean.take(statusIndex).any { it in checkoutOtherPageTitles }) return null
     val receipt = clean.drop(statusIndex + 1).take(ALIPAY_RECEIPT_FIELD_LIMIT)
         .takeWhile { !alipayReceiptTail.matches(it) }
-    if (receipt.any(checkoutBlockingStatus::matches)) return null
+    val incomeStatus = alipayIncomeStatus.matchEntire(clean[statusIndex])
+    val income = incomeStatus != null
+    if (receipt.any { alipayUnsettledReceipt.matches(it) ||
+            (checkoutBlockingStatus.matches(it) && !(income && alipayIncomeStatus.matches(it))) ||
+            (income && checkoutStatus.matches(it)) || (!income && alipayIncomeStatus.matches(it))
+        }
+    ) return null
     val methods = receipt.checkoutFields(alipayReceiptMethod).distinct()
-    if (methods.isEmpty() || methods.any { it !in huabeiReceiptMethods }) return null
-
-    val statusAmount = checkoutStatus.matchEntire(clean[statusIndex])?.groupValues?.get(1)
+    val huabei = !income && methods.isNotEmpty() && methods.all { it in huabeiReceiptMethods }
+    val statuses = if (income) alipayIncomeStatus else checkoutStatus
+    val statusAmount = statuses.matchEntire(clean[statusIndex])?.groupValues?.get(1)
         ?.takeIf(String::isNotBlank)?.let(::checkoutAmount)
     val nextAmount = receipt.amountAt(0, allowBareDecimal = true)
-    val statedAmounts = receipt.checkoutFields(checkoutExplicitAmount)
+    val statedAmounts = receipt.checkoutFields(if (income) alipayIncomeAmount else checkoutExplicitAmount)
         .mapNotNull { checkoutAmount(it, allowUnlabeledNumber = true) }
-    val amounts = (listOfNotNull(statusAmount, nextAmount) + statedAmounts).distinct()
-    if (amounts.singleOrNull() == 0L ||
-        (amounts.isEmpty() && clean.none { it == "完成" || it == "支付完成" })
-    ) return null
+    val repeatedStatusAmounts = receipt.mapNotNull { label ->
+        statuses.matchEntire(label)?.groupValues?.get(1)?.let(::checkoutAmount)
+    }
+    val amounts = (listOfNotNull(statusAmount, nextAmount) + statedAmounts + repeatedStatusAmounts).distinct()
+    val amount = amounts.singleOrNull()
+    val transactionId = receipt.checkoutFields(checkoutTransactionField).checkoutSingleId()
+    val orderId = receipt.checkoutFields(checkoutOrderField).checkoutSingleId()
+    val hasCompletion = receipt.any { it == "完成" || it == "支付完成" || it == "收款完成" }
+    val creditedBalance = income && receipt.any(alipayCreditedBalance::matches)
+
+    if (huabei) {
+        if (amount == 0L || (amounts.isEmpty() && clean.none { it == "完成" || it == "支付完成" })) return null
+    } else {
+        if (amount == null || amount <= 0L || methods.size > 1) return null
+        if (transactionId == null && orderId == null && !hasCompletion && !creditedBalance &&
+            methods.isEmpty() && statedAmounts.isEmpty() && !(income && statusAmount != null)
+        ) return null
+    }
+
+    val funding = when {
+        creditedBalance -> "ALIPAY_BALANCE"
+        huabei -> if (amounts.size <= 1) "HUABEI" else ""
+        income -> ""
+        else -> methods.singleOrNull()?.let { PaymentRecognition.fundingFromMethod(ALIPAY_PACKAGE, it) }.orEmpty()
+    }
 
     return CheckoutMatch(
-        amount = amounts.singleOrNull(),
-        funding = if (amounts.size <= 1) "HUABEI" else "",
-        merchant = "抖音生活服务商家".takeIf { it in receipt }.orEmpty(),
-        transactionId = receipt.checkoutFields(checkoutTransactionField).checkoutSingleId(),
-        orderId = receipt.checkoutFields(checkoutOrderField).checkoutSingleId(),
+        amount = amount,
+        funding = funding,
+        merchant = "抖音生活服务商家".takeIf { !income && it in receipt }.orEmpty(),
+        transactionId = transactionId,
+        orderId = orderId,
         amountConflict = amounts.size > 1,
+        direction = if (income) "INCOME" else "EXPENSE",
     )
 }
 

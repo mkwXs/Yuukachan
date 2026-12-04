@@ -10,3 +10,7 @@ local.properties
 /UI_IMPLEMENTATION.md
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.keystore.base64
+/scripts/__pycache__/

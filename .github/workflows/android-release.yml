@@ -1,0 +1,109 @@
+name: Android Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Existing stable Git tag, for example v1.1.0'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    concurrency:
+      group: yuukachan-stable-release
+      cancel-in-progress: false
+    steps:
+      - name: Resolve the requested tag
+        id: version
+        env:
+          REQUESTED_TAG: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then REQUESTED_TAG="$GITHUB_REF_NAME"; fi
+          if [[ ! "$REQUESTED_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Enter an existing stable tag in vMAJOR.MINOR.PATCH format."
+            exit 1
+          fi
+          printf 'tag=%s\n' "$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the checked out tag and Gradle version
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: python3 scripts/release_android.py validate --tag "$RELEASE_TAG" --require-checked-out-tag
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Android SDK components
+        run: sdkmanager 'platforms;android-35' 'build-tools;34.0.0'
+      - name: Run tests
+        run: |
+          bash gradlew --no-daemon :app:testDebugUnitTest
+          python3 -m unittest discover -s scripts -p 'test_release_android.py'
+      - name: Verify the historical key and build the signed Release
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD ANDROID_STORE_PASSWORD ANDROID_CERT_SHA256; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Configure $name before building the signed release."
+              exit 1
+            fi
+          done
+          python3 scripts/release_android.py validate --tag "$RELEASE_TAG" --certificate
+          umask 077
+          export ANDROID_KEYSTORE_PATH
+          ANDROID_KEYSTORE_PATH="$(mktemp "$RUNNER_TEMP/yuukachan-signing.XXXXXX")"
+          trap 'rm -f -- "$ANDROID_KEYSTORE_PATH"' EXIT
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH" 2>/dev/null; then
+            echo "::error::The configured keystore Base64 could not be decoded."
+            exit 1
+          fi
+          unset ANDROID_KEYSTORE_BASE64
+          java scripts/VerifySigningKey.java
+          bash gradlew --no-daemon --no-configuration-cache :app:lintRelease :app:assembleRelease
+      - name: Verify the signed APK and prepare release artifacts
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/build-tools/34.0.0"
+          apk="app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          "$sdk/zipalign" -c -p 4 "$apk"
+          "$sdk/apksigner" verify --verbose --print-certs "$apk" > "$RUNNER_TEMP/yuukachan-signer.txt"
+          python3 scripts/release_android.py prepare --tag "$RELEASE_TAG" --apk "$apk" \
+            --aapt "$sdk/aapt" --signer-report "$RUNNER_TEMP/yuukachan-signer.txt" --out "$RUNNER_TEMP/yuukachan-release"
+      - name: Upload and publish the verified draft
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+          SOURCE_RELEASE_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY_TOKEN: ${{ secrets.RELEASE_REPOSITORY_TOKEN }}
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/build-tools/34.0.0"
+          python3 scripts/release_android.py publish --tag "$RELEASE_TAG" --out "$RUNNER_TEMP/yuukachan-release" \
+            --aapt "$sdk/aapt" --apksigner "$sdk/apksigner"

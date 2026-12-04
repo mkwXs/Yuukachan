@@ -72,6 +72,10 @@ class PaymentNotificationListener : NotificationListenerService() {
             Diagnostics.paymentStatus = "${check.channel}：${check.reason}"
             return
         }
+        if (check.candidate.isWeChatTransferReceipt()) {
+            Diagnostics.paymentStatus = "微信：转账收款可在微信收款页直接记账"
+            return
+        }
         scope.launch {
             try {
                 if (!recognitionEnabled || !Diagnostics.connected) return@launch
@@ -89,7 +93,9 @@ class PaymentNotificationListener : NotificationListenerService() {
                 } else {
                     "${check.channel}：同一通知已处理"
                 }
-                if (added && recognitionEnabled && Diagnostics.connected) {
+                if (added && candidate.isWeChatPacket()) {
+                    WeChatPacketPrompts.remember(candidate)
+                } else if (added && recognitionEnabled && Diagnostics.connected) {
                     PaymentOverlay.deliver(applicationContext, candidate, PaymentPromptOrigin.NOTIFICATION) {
                         if (recognitionEnabled && alertsEnabled && Diagnostics.connected) {
                             val sent = PaymentAlertNotification.show(applicationContext, candidate)
@@ -131,7 +137,7 @@ class PaymentNotificationListener : NotificationListenerService() {
                 }
                 if (generation != scanGeneration) return@launch
                 if (Diagnostics.enabled) checks.forEach { Diagnostics.add(it.summary) }
-                val matchedChecks = checks.filter { it.candidate != null }
+                val matchedChecks = checks.filter { it.candidate?.isWeChatTransferReceipt() == false }
                 if (matchedChecks.isEmpty()) {
                     Diagnostics.paymentScanReport = PaymentScanReport(checks.size, emptyList())
                     Diagnostics.scanStatus = checks.firstOrNull()?.let {
@@ -216,7 +222,7 @@ class PaymentNotificationListener : NotificationListenerService() {
             }
             if (groups) return PaymentCheck(channel, summary, "通知分组摘要", null)
             val candidate = PaymentRecognition.fromMoneyMessage(
-                sbn.packageName, title, recentMessage.ifBlank { text }, sbn.key, sbn.postTime,
+                sbn.packageName, title, recentMessage.ifBlank { text }, sbn.key, sbn.postTime, sender = sender,
             )
             val reason = if (candidate != null) "资金消息待核对" else "普通消息，未生成账单"
             return PaymentCheck(channel, summary, reason, candidate)

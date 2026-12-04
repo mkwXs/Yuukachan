@@ -56,6 +56,13 @@ internal fun evaluatePaymentContent(
         candidates.any { it.amountMinor == 0L && it.fundingHint.isEmpty() }
     val amountConflict = amounts.size > 1 || transactions.size > 1 || installmentAmountConflict
     val directionConflict = directions.size > 1 || identityConflict
+    val completedReceipt = candidates.any { !it.reviewRequired && (it.direction == "INCOME" || it.eventKind != "PAYMENT") }
+    if (completedReceipt && (amountConflict || directionConflict || layouts.any {
+            PaymentRecognition.hasConflictingReceiptLayout(packageName, it.title, it.body)
+        })
+    ) {
+        return PaymentContentResult(null, "收款或转账通知内容不一致")
+    }
     val hasConflict = amountConflict || directionConflict || merchants.size > 1 || fundingHints.size > 1
 
     val best = candidates.maxWith(

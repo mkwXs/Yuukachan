@@ -243,7 +243,7 @@ private fun CheckoutRecognitionSettings(
     ) {
         Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("应用内支付识别", style = MaterialTheme.typography.titleLarge)
-            Text("开启后在本机检查美团、抖音和支付宝前台页面的可访问文字，识别付款结果；微信仅检查转账收款结果页，识别已收款收入。支付宝页面匹配花呗付款。付款、收款和账单确认都由你操作。")
+            Text("开启后在本机识别美团、抖音的付款结果、支付宝的收付款结果，以及微信的转账结果和红包详情。识别结果进入待确认账单。付款、收款和账单确认都由你操作。")
             val access = if (accessGranted) "已开启" else "未开启"
             val connection = if (Diagnostics.checkoutConnected && accessGranted) "已连接" else "未连接"
             Text("无障碍授权：$access\n服务连接：$connection")

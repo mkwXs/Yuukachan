@@ -40,6 +40,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.annotation.MainThread
 import androidx.core.content.ContextCompat
 import androidx.core.widget.NestedScrollView
 import androidx.core.widget.doAfterTextChanged
@@ -87,6 +88,8 @@ object PaymentOverlay {
         val screenOffReceiver: BroadcastReceiver,
         val timeout: Runnable,
         val initialDeadline: Long,
+        val completeWeChatTransfer: ((PaymentCandidate) -> Boolean)?,
+        val pageEditor: Boolean,
         var walletJob: Job? = null,
     )
 
@@ -94,6 +97,7 @@ object PaymentOverlay {
         val view: View,
         val walletPicker: WalletPicker,
         val enrich: (PaymentCandidate) -> Unit,
+        val completeWeChatTransfer: ((PaymentCandidate) -> Boolean)?,
         val onShown: () -> Unit,
         val onDismissed: () -> Unit,
     )
@@ -103,8 +107,11 @@ object PaymentOverlay {
         val candidate: PaymentCandidate,
         val origin: PaymentPromptOrigin,
         val expiresAt: Long,
+        val canShow: () -> Boolean,
         val onUnavailable: () -> Unit,
     )
+
+    private data class DirectWeChatTransfer(val receipt: PaymentCandidate?)
 
     private var active: ActivePrompt? = null
     private val waiting = ArrayDeque<Delivery>()
@@ -125,27 +132,98 @@ object PaymentOverlay {
         context: Context,
         candidate: PaymentCandidate,
         origin: PaymentPromptOrigin,
+        canShow: () -> Boolean = { true },
         onUnavailable: () -> Unit,
     ) {
         val app = context.applicationContext
         runOnMain {
             expireQueuedDeliveries()
             val fingerprint = candidate.fingerprint
+            waiting.removeAll { it.candidate.fingerprint == fingerprint && !it.canShow() }
             if (active?.fingerprint == fingerprint || waiting.any { it.candidate.fingerprint == fingerprint }) {
                 return@runOnMain
             }
             if (waiting.size >= QUEUE_LIMIT) {
                 Diagnostics.overlayStatus = "悬浮窗队列已满，新账单保留在待确认"
+                if (candidate.isWeChatPacket() && candidate.direction == "INCOME") runCatching(onUnavailable)
                 return@runOnMain
             }
             val expiresAt = SystemClock.elapsedRealtime() + QUEUE_MILLIS
-            waiting.addLast(Delivery(app, candidate, origin, expiresAt, onUnavailable))
+            waiting.addLast(Delivery(app, candidate, origin, expiresAt, canShow, onUnavailable))
             if (active != null || Diagnostics.inForeground) {
                 Diagnostics.overlayStatus = "新账单等待显示悬浮窗"
             }
             drain()
         }
     }
+
+    @MainThread
+    internal fun showWeChatPageEditor(
+        context: Context,
+        candidate: PaymentCandidate,
+        canShow: () -> Boolean,
+    ): Boolean {
+        if (Looper.myLooper() != Looper.getMainLooper() || Diagnostics.inForeground ||
+            !candidate.isEditableWeChatPage()
+        ) return false
+        val current = active
+        if (current != null) return current.pageEditor && current.fingerprint == candidate.fingerprint
+        if (!canShow()) return false
+
+        return showOnMain(
+            context.applicationContext, candidate, PaymentPromptOrigin.CHECKOUT_SCREEN, pageEditor = true,
+        )
+    }
+
+    @MainThread
+    internal fun showDirectWeChatTransfer(
+        context: Context,
+        fingerprint: String,
+        preview: PaymentCandidate,
+        receipt: PaymentCandidate? = null,
+        canShow: () -> Boolean,
+    ): Boolean {
+        if (Looper.myLooper() != Looper.getMainLooper() || Diagnostics.inForeground) return false
+        if (!preview.isDirectWeChatTransfer() ||
+            receipt != null && !preview.matchesVerifiedWeChatReceipt(receipt)
+        ) return false
+        val showing = active
+        if (showing != null) {
+            val complete = showing.completeWeChatTransfer ?: return false
+            if (showing.fingerprint != fingerprint) return false
+            return receipt?.let(complete) ?: true
+        }
+        if (!canShow()) return false
+        return showOnMain(
+            context.applicationContext,
+            preview.copy(fingerprint = fingerprint),
+            PaymentPromptOrigin.CHECKOUT_SCREEN,
+            direct = DirectWeChatTransfer(receipt),
+        )
+    }
+
+    @MainThread
+    internal fun completeDirectWeChatTransfer(fingerprint: String, receipt: PaymentCandidate): Boolean {
+        if (Looper.myLooper() != Looper.getMainLooper()) return false
+        val current = active?.takeIf { it.fingerprint == fingerprint } ?: return false
+        return current.completeWeChatTransfer?.invoke(receipt) ?: false
+    }
+
+    internal fun dismissDirectWeChatTransfer() {
+        runOnMain {
+            active?.takeIf { it.completeWeChatTransfer != null }?.let { dismissOnMain(it.fingerprint) }
+        }
+    }
+
+    private fun PaymentCandidate.isDirectWeChatTransfer() =
+        channel == "微信支付" && direction == "INCOME" && eventKind == "TRANSFER" && !simulated && amountMinor >= 0L
+
+    private fun PaymentCandidate.isVerifiedWeChatTransfer() =
+        isDirectWeChatTransfer() && amountMinor > 0L && fromCheckoutScreen &&
+            paidAtMillis > 0L && fingerprint.isNotBlank()
+
+    private fun PaymentCandidate.matchesVerifiedWeChatReceipt(receipt: PaymentCandidate) =
+        receipt.isVerifiedWeChatTransfer() && (amountMinor == 0L || receipt.amountMinor == amountMinor)
 
     internal fun enrichCheckout(candidate: PaymentCandidate) {
         if (!candidate.fromCheckoutScreen) return
@@ -197,6 +275,7 @@ object PaymentOverlay {
         expireQueuedDeliveries()
         while (active == null && !Diagnostics.inForeground) {
             val delivery = waiting.removeFirstOrNull() ?: break
+            if (!delivery.canShow()) continue
             if (showOnMain(delivery.context, delivery.candidate, delivery.origin)) break
             notifyUnavailable(delivery)
         }
@@ -208,7 +287,7 @@ object PaymentOverlay {
         while (waiting.firstOrNull()?.let { it.expiresAt <= now } == true) {
             val expired = waiting.removeFirst()
             Diagnostics.overlayStatus = "悬浮窗等待超时，账单保留在待确认"
-            if (!Diagnostics.inForeground) notifyUnavailable(expired)
+            if (!Diagnostics.inForeground && expired.canShow()) notifyUnavailable(expired)
         }
     }
 
@@ -230,6 +309,8 @@ object PaymentOverlay {
         app: Context,
         candidate: PaymentCandidate,
         origin: PaymentPromptOrigin,
+        direct: DirectWeChatTransfer? = null,
+        pageEditor: Boolean = false,
     ): Boolean {
         val unavailable = unavailableReason(app)
         if (unavailable != null) {
@@ -249,7 +330,16 @@ object PaymentOverlay {
             Diagnostics.overlayStatus = "系统当前无法显示悬浮窗"
             return false
         }
-        val content = createPrompt(windowContext, app, manager, candidate)
+        val content = try {
+            createPrompt(windowContext, app, manager, candidate, direct, pageEditor)
+        } catch (_: RuntimeException) {
+            Diagnostics.overlayStatus = when {
+                pageEditor -> "无法创建微信记账窗口"
+                direct != null -> "无法创建微信转账记账窗口"
+                else -> "无法创建悬浮窗，账单保留在待确认"
+            }
+            return false
+        }
         val card = content.view
         val widthDp = (windowContext.resources.configuration.screenWidthDp - 12).coerceIn(180, 460)
         val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -303,6 +393,7 @@ object PaymentOverlay {
         val prompt = ActivePrompt(
             candidate.fingerprint, origin, app, manager, card, content.enrich, content.onDismissed,
             params, screenOffReceiver, timeout, SystemClock.elapsedRealtime() + duration,
+            content.completeWeChatTransfer, pageEditor,
         )
         active = prompt
         val changed = unavailableReason(app)
@@ -343,15 +434,22 @@ object PaymentOverlay {
         app: Context,
         manager: WindowManager,
         candidate: PaymentCandidate,
+        direct: DirectWeChatTransfer?,
+        pageEditor: Boolean,
     ): PromptContent {
         val fingerprint = candidate.fingerprint
+        val inboxBacked = direct == null && !pageEditor
         val source = when {
             candidate.simulated -> "SIMULATED"
-            candidate.fromCheckoutScreen -> "CHECKOUT_SCREEN"
+            direct != null || candidate.fromCheckoutScreen -> "CHECKOUT_SCREEN"
             else -> "NOTIFICATION"
         }
-        val walletPicker = WalletPicker(context, candidate)
-        var checkoutDetails = candidate
+        var directReceipt = direct?.receipt
+        var checkoutDetails = directReceipt ?: candidate
+        val walletPicker = WalletPicker(
+            context,
+            if (pageEditor && candidate.direction.isEmpty()) checkoutDetails.copy(fundingHint = "") else checkoutDetails,
+        )
         var amountEdited = false
         var direction = candidate.direction.takeIf { it == "EXPENSE" || it == "INCOME" }
         var categoryCatalog: List<LedgerCategory>? = null
@@ -375,7 +473,11 @@ object PaymentOverlay {
             addView(categoryStatus, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(categoryViewport, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
-        val directionOptions = listOf("EXPENSE" to button(context, "支出"), "INCOME" to button(context, "收入"))
+        val directionOptions = if (direct == null) {
+            listOf("EXPENSE" to button(context, "支出"), "INCOME" to button(context, "收入"))
+        } else {
+            emptyList()
+        }
 
         fun selectedCategory(forDirection: String, catalog: List<LedgerCategory>): LedgerCategory? =
             catalog.firstOrNull { it.type == forDirection && it.id == categorySelections[forDirection] }
@@ -447,7 +549,7 @@ object PaymentOverlay {
             setTextColor(LedgerVisual.onGraphite)
             setHintTextColor(muted)
             backgroundTintList = ColorStateList.valueOf(outline)
-            if (candidate.amountMinor > 0) setText(formatAmountMinor(candidate.amountMinor))
+            if (checkoutDetails.amountMinor > 0) setText(formatAmountMinor(checkoutDetails.amountMinor))
         }
         val note = EditText(context).apply {
             visibility = View.GONE
@@ -552,13 +654,31 @@ object PaymentOverlay {
         }
         val confirm = prominentButton(context, "确认保存")
         val kindCaption = paymentKindLabel(candidate.eventKind)
-        val kindLabel = label(context, kindCaption + if (candidate.reviewRequired) " · 需核对" else "", 12f, ink, bold = true).apply {
+        val initialKindLabel = when {
+            direct != null -> when {
+                directReceipt == null -> "待收款"
+                directReceipt?.reviewRequired == true -> "已收款 · 时间待核对"
+                else -> "已收款"
+            }
+            pageEditor -> "待核对"
+            candidate.reviewRequired -> "$kindCaption · 需核对"
+            else -> kindCaption
+        }
+        val kindLabel = label(context, initialKindLabel, 12f, ink, bold = true).apply {
             setPadding(context.dp(6), context.dp(3), context.dp(6), context.dp(3))
             background = shape(context, softSurface, 8)
         }
+        val awaitingWeChatReceipt = label(context, "请先在微信点「收款」", 12f, muted).apply {
+            visibility = if (direct != null && directReceipt == null) View.VISIBLE else View.GONE
+        }
         val formBody = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            val title = if (candidate.simulated) "测试账单" else "确认账单"
+            val title = when {
+                direct != null -> "微信转账记账"
+                pageEditor -> "微信记账"
+                candidate.simulated -> "测试账单"
+                else -> "确认账单"
+            }
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -602,6 +722,7 @@ object PaymentOverlay {
                     context.fullRow(1),
                 )
             }, context.fullRow(6))
+            if (direct != null) addView(awaitingWeChatReceipt, context.fullRow(5))
             addView(walletPicker.view, context.fullRow(7))
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -614,13 +735,13 @@ object PaymentOverlay {
         }
         val formPanel = receiptPanel(context, formBody) {
             addView(cancel, context.actionSlot())
-            addView(open, context.actionSlot(1.1f))
+            if (inboxBacked) addView(open, context.actionSlot(1.1f))
             addView(confirm, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.45f))
         }
 
         val existingSummary = label(context, "", 14f, ink, bold = true)
         val duplicateError = label(context, "", 12f, Color.rgb(180, 35, 56)).apply { visibility = View.GONE }
-        val ignoreDuplicate = button(context, "忽略").apply { minHeight = context.dp(48) }
+        val ignoreDuplicate = button(context, if (inboxBacked) "忽略" else "关闭").apply { minHeight = context.dp(48) }
         val keepDuplicate = prominentButton(context, "继续记录")
         val duplicateBody = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -637,7 +758,7 @@ object PaymentOverlay {
             addView(keepDuplicate, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.25f))
         }.apply { visibility = View.GONE }
 
-        val panel = ReceiptHeightLimit(context, manager).apply {
+        val panel = ReceiptHeightLimit(context, manager, heightPercent = if (inboxBacked) 40 else 33).apply {
             background = shape(context, paper, 12).apply { setStroke(context.dp(1), outline) }
             addView(formPanel, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(duplicatePanel, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -652,8 +773,20 @@ object PaymentOverlay {
                 categoryButtons.values + directionOptions.map { it.second }
             controls.forEach { it.isEnabled = !saving }
             walletPicker.allowSelection(!saving)
-            confirm.text = if (saving) "保存中…" else "确认保存"
+            val waitingForReceipt = direct != null && directReceipt == null
+            if (waitingForReceipt) {
+                amountButton.isEnabled = false
+                noteButton.isEnabled = false
+            }
+            confirm.isEnabled = !saving && !waitingForReceipt
+            confirm.alpha = if (waitingForReceipt) 0.55f else 1f
+            confirm.text = when {
+                saving -> "保存中…"
+                waitingForReceipt -> "收款后保存"
+                else -> "确认保存"
+            }
         }
+        if (direct != null) setFormSaving(false)
 
         fun showError(message: String) {
             error.text = message
@@ -677,14 +810,15 @@ object PaymentOverlay {
         fun duplicateQuery() = SimilarBillQuery(
             amountMinor = parseAmountMinor(amount.text.toString()) ?: 0L,
             type = direction ?: "UNKNOWN",
-            channel = candidate.channel,
-            eventKind = candidate.eventKind,
-            paidAtMillis = candidate.paidAtMillis,
-            merchant = candidate.merchant,
+            channel = checkoutDetails.channel,
+            eventKind = checkoutDetails.eventKind,
+            paidAtMillis = checkoutDetails.paidAtMillis,
+            merchant = checkoutDetails.merchant,
             source = source,
         )
 
         fun checkDuplicate() {
+            if (direct != null && directReceipt == null || pageEditor && direction == null) return
             val query = duplicateQuery()
             duplicateJob?.cancel()
             if (query.amountMinor <= 0 || acknowledgedDuplicateId != null || duplicate != null) return
@@ -706,7 +840,7 @@ object PaymentOverlay {
 
         fun finishReceipt(result: String) {
             try {
-                PaymentAlertNotification.dismiss(app, fingerprint)
+                PaymentAlertNotification.dismiss(app, directReceipt?.fingerprint ?: fingerprint)
             } catch (_: RuntimeException) {
                 // Clearing the system notification is separate from the committed write.
             }
@@ -723,6 +857,10 @@ object PaymentOverlay {
         }
         ignoreDuplicate.setOnClickListener {
             if (active?.view !== panel || duplicate == null) return@setOnClickListener
+            if (!inboxBacked) {
+                dismissOnMain(fingerprint)
+                return@setOnClickListener
+            }
             ignoreDuplicate.isEnabled = false
             keepDuplicate.isEnabled = false
             duplicateError.visibility = View.GONE
@@ -745,6 +883,9 @@ object PaymentOverlay {
         }
         confirm.setOnClickListener {
             if (active?.view !== panel || !confirm.isEnabled) return@setOnClickListener
+            val verifiedReceipt = directReceipt
+            if (direct != null && verifiedReceipt == null) return@setOnClickListener
+            val detailsForSave = verifiedReceipt ?: candidate
             val blocked = unavailableReason(app)
             if (blocked != null) {
                 dismissOnMain(fingerprint, blocked)
@@ -780,15 +921,15 @@ object PaymentOverlay {
                 id = UUID.randomUUID().toString(),
                 amountMinor = chosenAmount,
                 category = category.name,
-                merchant = candidate.merchant,
+                merchant = detailsForSave.merchant,
                 note = note.text.toString().trim(),
-                paidAtMillis = candidate.paidAtMillis,
+                paidAtMillis = detailsForSave.paidAtMillis,
                 source = source,
-                channel = candidate.channel,
+                channel = detailsForSave.channel,
                 walletAccountId = selectedWallet?.id,
                 walletAccountName = selectedWallet?.name,
                 type = chosenDirection,
-                eventKind = candidate.eventKind,
+                eventKind = detailsForSave.eventKind,
                 categoryId = category.id,
             )
             val acknowledged = acknowledgedDuplicateId
@@ -797,7 +938,12 @@ object PaymentOverlay {
             error.visibility = View.GONE
             scope.launch {
                 val saved = try {
-                    LedgerDatabase.get(app).confirmPayment(fingerprint, entry, acknowledged)
+                    val database = LedgerDatabase.get(app)
+                    when {
+                        verifiedReceipt != null -> database.saveConfirmedWeChatTransfer(verifiedReceipt, entry, acknowledged)
+                        pageEditor -> database.saveConfirmedWeChatPage(candidate, entry, acknowledged)
+                        else -> database.confirmPayment(fingerprint, entry, acknowledged)
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (match: PossibleDuplicateBillException) {
@@ -808,9 +954,14 @@ object PaymentOverlay {
                     return@launch
                 } catch (failure: Exception) {
                     if (active?.view === panel) {
-                        Diagnostics.overlayStatus = "悬浮窗保存失败，账单仍可从待确认查看"
+                        Diagnostics.overlayStatus = when {
+                            pageEditor -> "微信账单保存失败"
+                            inboxBacked -> "悬浮窗保存失败，账单仍可从待确认查看"
+                            else -> "微信转账账单保存失败"
+                        }
                         setFormSaving(false)
-                        showError((failure as? LedgerWriteException)?.message ?: "未能保存。请重试，或打开应用处理。")
+                        val retry = if (inboxBacked) "未能保存。请重试，或打开应用处理。" else "未能保存，请重试。"
+                        showError((failure as? LedgerWriteException)?.message ?: retry)
                     }
                     return@launch
                 }
@@ -827,7 +978,7 @@ object PaymentOverlay {
             view = panel,
             walletPicker = walletPicker,
             enrich = update@{ revision ->
-                if (!confirm.isEnabled) return@update
+                if (!inboxBacked || !confirm.isEnabled) return@update
                 val previous = checkoutDetails
                 val merged = previous.withCheckoutDetails(revision)
                 if (merged === previous) return@update
@@ -838,6 +989,24 @@ object PaymentOverlay {
                 }
                 if (merged.fundingHint != previous.fundingHint) walletPicker.updateFunding(merged)
                 kindLabel.text = kindCaption + if (merged.reviewRequired) " · 需核对" else ""
+            },
+            completeWeChatTransfer = direct?.let {
+                complete@{ receipt ->
+                    if (!candidate.matchesVerifiedWeChatReceipt(receipt)) return@complete false
+                    val previous = directReceipt
+                    if (previous != null) {
+                        return@complete previous.fingerprint == receipt.fingerprint && previous.amountMinor == receipt.amountMinor
+                    }
+                    directReceipt = receipt
+                    checkoutDetails = receipt
+                    if (candidate.amountMinor == 0L) amount.setText(formatAmountMinor(receipt.amountMinor))
+                    walletPicker.updateFunding(receipt)
+                    kindLabel.text = if (receipt.reviewRequired) "已收款 · 时间待核对" else "已收款"
+                    awaitingWeChatReceipt.visibility = View.GONE
+                    setFormSaving(false)
+                    checkDuplicate()
+                    true
+                }
             },
             onShown = {
                 checkDuplicate()
@@ -883,9 +1052,13 @@ object PaymentOverlay {
         }, context.fullRow(6))
     }
 
-    private class ReceiptHeightLimit(context: Context, private val manager: WindowManager) : FrameLayout(context) {
+    private class ReceiptHeightLimit(
+        context: Context,
+        private val manager: WindowManager,
+        private val heightPercent: Int,
+    ) : FrameLayout(context) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val cap = (displayHeight() * 2L / 5L).toInt().coerceAtLeast(1)
+            val cap = (displayHeight().toLong() * heightPercent / 100).toInt().coerceAtLeast(1)
             val available = if (View.MeasureSpec.getMode(heightMeasureSpec) == View.MeasureSpec.UNSPECIFIED) cap
                 else minOf(cap, View.MeasureSpec.getSize(heightMeasureSpec))
             super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(available, View.MeasureSpec.AT_MOST))

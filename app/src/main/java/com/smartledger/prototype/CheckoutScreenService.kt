@@ -10,6 +10,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +34,53 @@ class CheckoutScreenService : AccessibilityService() {
         var leftResult = false
     }
 
+    private enum class WeChatReminderPage(val kind: WeChatReminderKind) {
+        PENDING_TRANSFER(WeChatReminderKind.TRANSFER),
+        CREDITED_TRANSFER(WeChatReminderKind.TRANSFER),
+        RECEIVED_PACKET(WeChatReminderKind.RED_PACKET),
+        TRANSFER(WeChatReminderKind.TRANSFER),
+        RED_PACKET(WeChatReminderKind.RED_PACKET),
+        PACKET_LIST(WeChatReminderKind.RED_PACKET),
+    }
+    private data class WeChatFrame(
+        val windowId: Int,
+        val scope: WeChatReadScope,
+        val labels: List<String>,
+        val eventLabels: List<String>?,
+    )
+    private data class IncomingTransferFields(val phase: WeChatIncomingTransferPhase, val labels: List<String>)
+    private class WeChatPageVisit(val windowId: Int, val page: WeChatReminderPage) {
+        val key = UUID.randomUUID().toString()
+        val beganAt = SystemClock.elapsedRealtime()
+        var outsideSince: Long? = null
+        var presented = false
+        var packetWrite: Job? = null
+        var displayFingerprint: String? = null
+    }
+    private data class RecentWeChatPacket(
+        val windowId: Int,
+        val amount: Long,
+        val direction: String,
+        val fingerprint: String,
+        val expiresAt: Long,
+    )
+    private data class WeChatEventFields(val windowId: Int, val expiresAt: Long, val labels: List<String>)
+    private class DirectTransferVisit(
+        val pendingWindowId: Int,
+        val key: String,
+        val preview: PaymentCandidate,
+        val identity: String?,
+    ) {
+        var lastPendingSeenAt: Long? = null
+        var receiptWindowId: Int? = null
+        var receipt: PaymentCandidate? = null
+        var checkedReceipt = false
+        var handled = false
+        var checking: Job? = null
+        var shown = false
+        var watchUntil = 0L
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val handler = Handler(Looper.getMainLooper())
     private val visits = mutableMapOf<String, Visit>()
@@ -43,13 +91,24 @@ class CheckoutScreenService : AccessibilityService() {
     private var scheduledReadAt = 0L
     private var enabledByUser = false
     private var alertsEnabled = false
-    private var wechatReceiptWindowId: Int? = null
+    private val wechatGate = WeChatWindowGate()
+    private var wechatReadWindowId: Int? = null
+    private var wechatReadAttempt = 0
+    private var wechatVisitWindowId: Int? = null
+    private var directTransferVisit: DirectTransferVisit? = null
+    private var wechatPageVisit: WeChatPageVisit? = null
+    private var recentWeChatPacket: RecentWeChatPacket? = null
+    private var wechatEventFields: WeChatEventFields? = null
 
     private val readWindow = Runnable {
         val packageName = scheduledPackage ?: return@Runnable
         scheduledPackage = null
         inspectForeground(packageName)
     }
+
+    private val readWeChatWindow = Runnable { readWeChatAttempt() }
+    private val watchDirectTransfer = Runnable { checkDirectTransferWindow() }
+    private val watchWeChatReminderPage = Runnable { checkWeChatReminderPageWindow() }
 
     override fun onCreate() {
         super.onCreate()
@@ -70,11 +129,24 @@ class CheckoutScreenService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        if (!ready() || event.isPassword || (Build.VERSION.SDK_INT >= 34 && event.isAccessibilityDataSensitive)) return
+        if (!ready()) return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            if (Build.VERSION.SDK_INT < 28 || event.windowChanges and FOREGROUND_WINDOW_CHANGES != 0) checkForegroundWindow()
+            return
+        }
         val packageName = event.packageName?.toString() ?: return
         if (packageName !in PaymentSources.checkoutPackages) return
+        if (event.isPassword || (Build.VERSION.SDK_INT >= 34 && event.isAccessibilityDataSensitive)) {
+            if (packageName == PaymentSources.WECHAT && event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                wechatGate.exclude(event.windowId)
+                cancelWeChatRead()
+                leaveWeChatReminderPage()
+                clearDirectTransfer()
+            }
+            return
+        }
         if (packageName == PaymentSources.WECHAT) {
-            inspectWeChatReceiptEvent(event)
+            inspectWeChatPaymentEvent(event)
             return
         }
 
@@ -104,6 +176,10 @@ class CheckoutScreenService : AccessibilityService() {
     override fun onInterrupt() {
         handler.removeCallbacks(readWindow)
         scheduledPackage = null
+        cancelWeChatRead()
+        clearDirectTransfer()
+        leaveWeChatReminderPage()
+        wechatEventFields = null
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -125,7 +201,9 @@ class CheckoutScreenService : AccessibilityService() {
         rideGate.clear()
         rideVisit = null
         fastReads.clear()
-        wechatReceiptWindowId = null
+        wechatGate.clear()
+        wechatVisitWindowId = null
+        recentWeChatPacket = null
         Diagnostics.checkoutStatus = null
         PaymentOverlay.dismissOrigin(PaymentPromptOrigin.CHECKOUT_SCREEN)
     }
@@ -134,22 +212,613 @@ class CheckoutScreenService : AccessibilityService() {
         getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false &&
         getSystemService(PowerManager::class.java)?.isInteractive == true
 
-    private fun inspectWeChatReceiptEvent(event: AccessibilityEvent) {
-        when (event.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                val className = event.className?.toString().orEmpty()
-                when {
-                    isWeChatTransferReceiptActivity(className) -> wechatReceiptWindowId = event.windowId
-                    className.startsWith("com.tencent.mm.") || event.windowId != wechatReceiptWindowId ->
-                        wechatReceiptWindowId = null
-                }
-                if (event.windowId == wechatReceiptWindowId) scheduleRead(PaymentSources.WECHAT, WINDOW_SETTLE_MILLIS)
+    private fun inspectWeChatPaymentEvent(event: AccessibilityEvent) {
+        val stateChanged = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (stateChanged && wechatEventFields?.windowId == event.windowId) wechatEventFields = null
+        val accepted = when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ->
+                wechatGate.onStateChanged(event.windowId, event.className?.toString().orEmpty())
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_ANNOUNCEMENT -> wechatGate.acceptsContent(event.windowId)
+            else -> return
+        }
+        if (!accepted) {
+            if (stateChanged) leaveWeChatReminderPage()
+            if (stateChanged && wechatReadWindowId == event.windowId) cancelWeChatRead()
+            if (stateChanged && directTransferVisit?.let {
+                    it.pendingWindowId == event.windowId || it.receiptWindowId == event.windowId
+                } == true) clearDirectTransfer()
+            if (stateChanged && wechatVisitWindowId == event.windowId) {
+                visits.remove(PaymentSources.WECHAT)
+                wechatVisitWindowId = null
             }
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                if (event.windowId == wechatReceiptWindowId) scheduleRead(PaymentSources.WECHAT, WINDOW_SETTLE_MILLIS)
+            return
+        }
+        rememberWeChatEventFields(event)
+        queueWeChatRead(event.windowId)
+    }
+
+    private fun queueWeChatRead(windowId: Int) {
+        if (wechatReadWindowId == windowId) return
+        cancelWeChatRead()
+        wechatReadWindowId = windowId
+        handler.postDelayed(readWeChatWindow, WECHAT_READ_DELAYS[0])
+    }
+
+    @Suppress("DEPRECATION")
+    private fun checkForegroundWindow() {
+        val (packageName, windowId) = try {
+            val root = checkoutForegroundRoot() ?: return
+            try { root.packageName?.toString() to root.windowId } finally { root.recycle() }
+        } catch (_: RuntimeException) {
+            return
+        }
+        if (packageName == PaymentSources.WECHAT) {
+            if (wechatGate.acceptsContent(windowId)) queueWeChatRead(windowId)
+        } else if (packageName != null && packageName != applicationContext.packageName) {
+            leaveWeChatReminderPage()
+            clearDirectTransfer()
+            wechatEventFields = null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun checkoutForegroundRoot(): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        if (active?.packageName?.toString() == PaymentSources.WECHAT) return active
+        val interactive = try { windows } catch (_: RuntimeException) { return active }
+        try {
+            if (active != null && interactive.none {
+                    it.id == active.windowId && it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+                }) return active
+            if (interactive.any {
+                    it.isActive && it.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                        it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD
+                }) return active
+            val appWindow = interactive.singleOrNull {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isActive || it.isFocused)
+            } ?: return active
+            val appRoot = appWindow.root ?: return active
+            if (appRoot.windowId != appWindow.id || appRoot.packageName?.toString() != PaymentSources.WECHAT) {
+                appRoot.recycle()
+                return active
+            }
+            active?.recycle()
+            return appRoot
+        } catch (_: RuntimeException) {
+            return active
+        } finally {
+            interactive.forEach(AccessibilityWindowInfo::recycle)
+        }
+    }
+
+    private fun rememberWeChatEventFields(event: AccessibilityEvent) {
+        val scope = wechatGate.scopeFor(event.windowId) ?: return
+        val fromEvent = eventLabels(event).fold(mutableListOf<String>()) { labels, raw ->
+            labels.apply { addAll(weChatPaymentLabels(scope.page, raw, lastOrNull())) }
+        }
+        val labels = if (reminderPage(fromEvent, scope.page) != null) fromEvent else {
+            if (scope.page == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+            try {
+                val fromSource = readLabels(event.source, PaymentSources.WECHAT, EVENT_NODE_LIMIT, EVENT_LABEL_LIMIT, scope)
+                fromSource.takeIf { reminderPage(it, scope.page) != null } ?: fromEvent
+            } catch (_: RuntimeException) {
+                fromEvent
             }
         }
-        // No WeChat chat/toast/click/announcement/event-source text is collected.
+        if (reminderPage(labels, scope.page) != null ||
+            (scope.page == WeChatPaymentPage.TRANSFER && labels.any { it !in WECHAT_PAGE_CHROME })
+        ) {
+            wechatEventFields = WeChatEventFields(event.windowId, SystemClock.elapsedRealtime() + EVENT_FIELDS_MILLIS, labels)
+        }
+    }
+
+    private fun cancelWeChatRead() {
+        handler.removeCallbacks(readWeChatWindow)
+        wechatReadWindowId = null
+        wechatReadAttempt = 0
+    }
+
+    private fun readWeChatAttempt() {
+        if (!ready() || wechatReadWindowId == null) {
+            cancelWeChatRead()
+            return
+        }
+        val unmatchedStatus = inspectWeChatForeground()
+        if (unmatchedStatus == null) {
+            cancelWeChatRead()
+            return
+        }
+        wechatReadAttempt++
+        if (wechatReadAttempt < WECHAT_READ_DELAYS.size) {
+            handler.postDelayed(readWeChatWindow, WECHAT_READ_DELAYS[wechatReadAttempt])
+        } else {
+            if (Diagnostics.checkoutStatus != unmatchedStatus &&
+                (wechatPageVisit != null || Diagnostics.enabled || wechatGate.scopeFor(wechatReadWindowId ?: -1)?.page != null)) {
+                Diagnostics.checkoutStatus = unmatchedStatus
+                if (Diagnostics.enabled) Diagnostics.add(unmatchedStatus)
+            }
+            cancelWeChatRead()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readWeChatFrame(): WeChatFrame? {
+        val packageName = PaymentSources.WECHAT
+        return try {
+            val root = checkoutForegroundRoot() ?: return null
+            val windowId = root.windowId
+            val scope = wechatGate.scopeFor(windowId)
+            if (root.packageName?.toString() != packageName || scope == null) {
+                root.recycle()
+                return null
+            }
+            var privateFields = false
+            val labels = readLabels(root, packageName, WECHAT_RECEIPT_NODE_LIMIT, WECHAT_RECEIPT_LABEL_LIMIT, scope) {
+                privateFields = true
+            }
+            val eventLabels = wechatEventFields?.takeIf {
+                !privateFields && it.windowId == windowId && it.expiresAt >= SystemClock.elapsedRealtime()
+            }?.labels
+            val fullLabels = if (eventLabels != null && labels.all { it in WECHAT_PAGE_CHROME }) eventLabels else labels
+            WeChatFrame(windowId, scope, fullLabels, eventLabels.takeIf { scope.page != null && labels.isNotEmpty() })
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private fun inspectWeChatForeground(): String? {
+        val packageName = PaymentSources.WECHAT
+        val frame = readWeChatFrame()
+        if (frame == null) {
+            val direct = directTransferVisit
+            if (direct?.receipt == null && direct?.lastPendingSeenAt?.let {
+                    SystemClock.elapsedRealtime() - it > DIRECT_TRANSFER_TRANSITION_MILLIS
+                } == true) clearDirectTransfer()
+            return "微信：暂未获取到前台微信页面"
+        }
+        val (windowId, scope, labels) = frame
+        if (labels.isEmpty()) {
+            if (wechatPageVisit?.windowId != windowId) noteWeChatReminderPageNoMatch(windowId)
+            return "微信：已收到页面事件，未读到可用交易字段"
+        }
+        val now = System.currentTimeMillis()
+        val current = visits[packageName].takeIf { wechatVisitWindowId == windowId } ?: Visit()
+        val direct = directTransferVisit
+        val incomingTransfer = incomingTransferFields(frame)
+        if (scope.page != WeChatPaymentPage.RED_PACKET) {
+            val key = direct?.takeIf { it.pendingWindowId == windowId }?.key ?: current.occurrenceKey
+            val pendingTransfer = readPendingWeChatTransfer(frame, incomingTransfer, now, key)
+            if (pendingTransfer != null) {
+                val visit = enterWeChatReminderPage(windowId, WeChatReminderPage.PENDING_TRANSFER)
+                val identity = weChatTransferPageIdentity(labels, now)
+                    ?: incomingTransfer?.labels?.let { weChatTransferPageIdentity(it, now) }
+                val status = showPendingDirectTransfer(windowId, key, pendingTransfer, identity, now)
+                if (status == null) visit.presented = true
+                return status
+            }
+        }
+        val claimedAmount = weChatClaimedPacketListAmount(labels)
+        if (claimedAmount != null) {
+            clearDirectTransfer()
+            val previousWrite = wechatPageVisit?.takeIf { it.page == WeChatReminderPage.RED_PACKET }?.packetWrite
+            val visit = enterWeChatReminderPage(windowId, WeChatReminderPage.PACKET_LIST)
+            showWeChatPacketList(visit, claimedAmount, previousWrite)
+            return null
+        }
+        val receiptKey = direct?.key ?: current.occurrenceKey
+        val observed = recognizeWeChatPaymentPage(
+            packageName, labels, now, receiptKey,
+            requireCompleteReceipt = scope.page == null,
+        )
+        if (observed?.isWeChatTransferReceipt() == true) {
+            leaveWeChatReminderPage()
+            return showCompletedDirectTransfer(windowId, receiptKey, observed, weChatTransferPageIdentity(labels, now))
+        }
+        if (incomingTransfer?.phase == WeChatIncomingTransferPhase.CREDITED) {
+            val visit = enterWeChatReminderPage(windowId, WeChatReminderPage.CREDITED_TRANSFER)
+            clearDirectTransfer()
+            val receiptFields = incomingTransfer.labels
+            val amount = weChatVisibleReminderAmount(receiptFields, WeChatReminderKind.TRANSFER)
+            val transferTime = weChatFieldTransferTimeMillis(receiptFields, now)
+            val identity = weChatTransferPageIdentity(receiptFields, now)
+            return showWeChatPageEditor(
+                visit, amount ?: 0L, transferTime ?: now,
+                identity ?: transferTime?.let { "transfer:$it|$amount" } ?: visit.key, direction = "INCOME",
+            )
+        }
+        val candidate = if (observed != null && receiptKey != current.occurrenceKey) recognizeWeChatPaymentPage(
+            packageName, labels, now, current.occurrenceKey, requireCompleteReceipt = scope.page == null,
+        ) else observed
+        if (candidate == null) {
+            val page = reminderPage(frame)
+            if (page != null && page != WeChatReminderPage.PENDING_TRANSFER && page != WeChatReminderPage.CREDITED_TRANSFER) {
+                val visit = enterWeChatReminderPage(windowId, page)
+                if (visit.presented) return null
+                val matchedLabels = if (reminderPage(labels, scope.page) == page) labels else frame.eventLabels.orEmpty()
+                val amount = weChatVisibleReminderAmount(matchedLabels, page.kind)
+                val timestamp = weChatFieldTransferTimeMillis(matchedLabels, now)
+                clearDirectTransfer()
+                return showWeChatPageEditor(
+                    visit, amount ?: 0L, timestamp ?: now,
+                    timestamp?.let { "transfer:$it|$amount" } ?: visit.key,
+                    direction = if (page == WeChatReminderPage.RECEIVED_PACKET) "INCOME" else "",
+                )
+            }
+            if (labels.any { it !in WECHAT_PAGE_CHROME } || wechatPageVisit?.windowId != windowId) {
+                noteWeChatReminderPageNoMatch(windowId)
+            }
+            val stillTransitioning = direct?.lastPendingSeenAt?.let {
+                SystemClock.elapsedRealtime() - it <= DIRECT_TRANSFER_TRANSITION_MILLIS
+            } == true
+            if (!stillTransitioning) clearDirectTransfer()
+            return "微信：已读到部分字段，未匹配完整交易结果"
+        }
+        if (candidate.isWeChatPacket()) {
+            clearDirectTransfer()
+            val page = if (candidate.direction == "INCOME") WeChatReminderPage.RECEIVED_PACKET else WeChatReminderPage.RED_PACKET
+            val visit = enterWeChatReminderPage(windowId, page)
+            showWeChatPacketOnEntry(visit, candidate)
+            return null
+        }
+        clearDirectTransfer()
+        leaveWeChatReminderPage()
+        wechatVisitWindowId = windowId
+        visits[packageName] = current
+        observe(packageName, current, CheckoutObservation(candidate, CheckoutObservationKind.RESULT))
+        return null
+    }
+
+    private fun incomingTransferFields(frame: WeChatFrame): IncomingTransferFields? {
+        val pageHint = frame.scope.page
+        val visiblePhase = recognizeWeChatIncomingTransferPhase(frame.labels, pageHint)
+        val supplement = frame.eventLabels
+        if (supplement != null && (visiblePhase == null ||
+                weChatVisibleReminderAmount(frame.labels, WeChatReminderKind.TRANSFER) == null)
+        ) {
+            val combined = frame.labels + supplement
+            val combinedPhase = recognizeWeChatIncomingTransferPhase(combined, pageHint)
+            if (combinedPhase != null && (visiblePhase == null || visiblePhase == combinedPhase)) {
+                return IncomingTransferFields(combinedPhase, combined)
+            }
+        }
+        return visiblePhase?.let { IncomingTransferFields(it, frame.labels) }
+    }
+
+    private fun readPendingWeChatTransfer(
+        frame: WeChatFrame,
+        incoming: IncomingTransferFields?,
+        now: Long,
+        key: String,
+    ): WeChatPendingTransfer? {
+        recognizeWeChatPendingTransfer(frame.labels, now, key)?.let { return it }
+        val labels = incoming?.takeIf { it.phase == WeChatIncomingTransferPhase.PENDING }?.labels ?: return null
+        val amount = weChatVisibleReminderAmount(labels, WeChatReminderKind.TRANSFER) ?: 0L
+        val timestamp = weChatFieldTransferTimeMillis(labels, now)
+        val reference = if (timestamp == null) "visit:$key" else "time:$timestamp"
+        return WeChatPendingTransfer(
+            amount, checkoutFingerprint("wechat-pending-transfer", PaymentSources.WECHAT, "$reference|$amount"),
+        )
+    }
+
+    private fun reminderPage(frame: WeChatFrame): WeChatReminderPage? =
+        reminderPage(frame.labels, frame.scope.page)
+            ?: frame.eventLabels?.let { reminderPage(it, frame.scope.page) }
+
+    private fun reminderPage(labels: List<String>, pageHint: WeChatPaymentPage?): WeChatReminderPage? =
+        when (recognizeWeChatIncomingTransferPhase(labels, pageHint)) {
+            WeChatIncomingTransferPhase.PENDING -> WeChatReminderPage.PENDING_TRANSFER
+            WeChatIncomingTransferPhase.CREDITED -> WeChatReminderPage.CREDITED_TRANSFER
+            null -> if (recognizeWeChatIncomeReminderPage(labels) == WeChatIncomeReminderPage.RECEIVED_PACKET) {
+                WeChatReminderPage.RECEIVED_PACKET
+            } else when (recognizeWeChatFieldReminder(labels, pageHint)) {
+                WeChatReminderKind.TRANSFER -> WeChatReminderPage.TRANSFER
+                WeChatReminderKind.RED_PACKET -> WeChatReminderPage.RED_PACKET
+                null -> null
+            }
+        }
+
+    private fun enterWeChatReminderPage(windowId: Int, page: WeChatReminderPage): WeChatPageVisit {
+        val current = wechatPageVisit
+        if (current != null && current.windowId == windowId && current.page == page) {
+            current.outsideSince = null
+            return current
+        }
+        leaveWeChatReminderPage()
+        val entered = WeChatPageVisit(windowId, page)
+        wechatPageVisit = entered
+        handler.postDelayed(watchWeChatReminderPage, WECHAT_PAGE_WATCH_INTERVAL_MILLIS)
+        return entered
+    }
+
+    private fun leaveWeChatReminderPage() {
+        handler.removeCallbacks(watchWeChatReminderPage)
+        val previous = wechatPageVisit ?: return
+        wechatPageVisit = null
+        previous.displayFingerprint?.let { PaymentOverlay.dismiss(it) }
+    }
+
+    private fun noteWeChatReminderPageNoMatch(windowId: Int) {
+        val current = wechatPageVisit ?: return
+        val now = SystemClock.elapsedRealtime()
+        val since = current.outsideSince ?: now.also { current.outsideSince = it }
+        if (windowId != current.windowId || now - since >= WECHAT_PAGE_DEPARTURE_MILLIS) {
+            leaveWeChatReminderPage()
+            clearDirectTransfer()
+        }
+    }
+
+    private fun checkWeChatReminderPageWindow() {
+        val current = wechatPageVisit ?: return
+        if (!ready()) {
+            leaveWeChatReminderPage()
+            return
+        }
+        if (SystemClock.elapsedRealtime() - current.beganAt >= WECHAT_PAGE_WATCH_MILLIS) return
+        checkForegroundWindow()
+        if (wechatPageVisit === current) handler.postDelayed(watchWeChatReminderPage, WECHAT_PAGE_WATCH_INTERVAL_MILLIS)
+    }
+
+    private fun isWeChatReminderPageVisible(visit: WeChatPageVisit): Boolean {
+        if (!ready() || wechatPageVisit !== visit) return false
+        val frame = readWeChatFrame() ?: return false
+        if (frame.windowId != visit.windowId) return false
+        if (visit.page == WeChatReminderPage.PACKET_LIST) {
+            return weChatClaimedPacketListAmount(frame.labels) != null
+        }
+        if (visit.page == WeChatReminderPage.CREDITED_TRANSFER) {
+            return incomingTransferFields(frame)?.phase == WeChatIncomingTransferPhase.CREDITED
+        }
+        val page = reminderPage(frame)
+        if (page == visit.page) return true
+        if (visit.page != WeChatReminderPage.RECEIVED_PACKET && visit.page != WeChatReminderPage.RED_PACKET) return false
+        val expectedDirection = if (visit.page == WeChatReminderPage.RECEIVED_PACKET) "INCOME" else "EXPENSE"
+        return recognizeWeChatPaymentPage(
+            PaymentSources.WECHAT, frame.labels, System.currentTimeMillis(), visit.key,
+            requireCompleteReceipt = frame.scope.page == null,
+        )?.let { it.isWeChatPacket() && it.direction == expectedDirection } == true
+    }
+
+    private fun showWeChatPageEditor(
+        visit: WeChatPageVisit,
+        amount: Long,
+        paidAt: Long,
+        reference: String = visit.key,
+        direction: String = "",
+    ): String? {
+        if (visit.presented) return null
+        val candidate = PaymentCandidate(
+            amountMinor = amount,
+            merchant = "",
+            channel = "微信支付",
+            paidAtMillis = paidAt,
+            fingerprint = checkoutFingerprint("wechat-page-editor", PaymentSources.WECHAT, reference),
+            direction = direction,
+            eventKind = visit.page.kind.name,
+            fromCheckoutScreen = true,
+        )
+        if (!PaymentOverlay.showWeChatPageEditor(applicationContext, candidate) { isWeChatReminderPageVisible(visit) }) {
+            return "微信：已识别交易页面，记账弹窗暂未显示"
+        }
+        visit.displayFingerprint = candidate.fingerprint
+        visit.presented = true
+        Diagnostics.checkoutStatus = "微信：已提交记账弹窗"
+        return null
+    }
+
+    private fun showWeChatPacketOnEntry(visit: WeChatPageVisit, candidate: PaymentCandidate) {
+        if (visit.presented || visit.packetWrite?.isActive == true) return
+        val now = System.currentTimeMillis()
+        val noStableId = candidate.fingerprint.startsWith("checkout:")
+        visit.packetWrite = scope.launch {
+            try {
+                val inbox = LedgerDatabase.get(applicationContext).paymentInboxDao()
+                val recent = recentWeChatPacket?.takeIf {
+                    noStableId && it.expiresAt >= now && it.windowId == visit.windowId &&
+                        it.amount == candidate.amountMinor && it.direction == candidate.direction
+                }
+                val canonical = if (recent == null) inbox.offerScreenPaymentWithPending(candidate).pending
+                    else inbox.pendingCandidate(recent.fingerprint)
+                if (canonical == null) {
+                    visit.presented = true
+                    if (wechatPageVisit === visit) Diagnostics.checkoutStatus = "微信：这笔红包已处理"
+                    return@launch
+                }
+                if (noStableId && recent == null) {
+                    recentWeChatPacket = RecentWeChatPacket(
+                        visit.windowId, candidate.amountMinor, candidate.direction, canonical.fingerprint,
+                        now + WECHAT_PACKET_REPEAT_MILLIS,
+                    )
+                }
+                WeChatPacketPrompts.remember(canonical)
+                if (!isWeChatReminderPageVisible(visit)) return@launch
+                deliverWeChatPacket(visit, canonical) { isWeChatReminderPageVisible(visit) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (wechatPageVisit === visit) Diagnostics.checkoutStatus = "微信：暂时无法读取红包账单"
+            }
+        }
+    }
+
+    private fun deliverWeChatPacket(visit: WeChatPageVisit, candidate: PaymentCandidate, canShow: () -> Boolean) {
+        visit.displayFingerprint = candidate.fingerprint
+        Diagnostics.checkoutStatus = "微信：已提交红包记账弹窗"
+        visit.presented = true
+        PaymentOverlay.deliver(applicationContext, candidate, PaymentPromptOrigin.CHECKOUT_SCREEN, canShow = canShow) {
+            visit.presented = false
+            if (wechatPageVisit === visit) Diagnostics.checkoutStatus = "微信：已识别红包，记账弹窗暂未显示"
+        }
+    }
+
+    private fun showPendingDirectTransfer(
+        windowId: Int,
+        key: String,
+        transfer: WeChatPendingTransfer,
+        identity: String?,
+        observedAtMillis: Long,
+    ): String? {
+        val visit = directTransferVisit?.takeIf {
+            it.pendingWindowId == windowId && it.preview.fingerprint == transfer.fingerprint && it.receipt == null
+        } ?: run {
+            clearDirectTransfer()
+            DirectTransferVisit(windowId, key, PaymentCandidate(
+                amountMinor = transfer.amountMinor,
+                merchant = "",
+                channel = "微信支付",
+                paidAtMillis = observedAtMillis,
+                fingerprint = transfer.fingerprint,
+                fundingHint = "WECHAT_BALANCE",
+                direction = "INCOME",
+                eventKind = "TRANSFER",
+                fromCheckoutScreen = true,
+            ), identity).also { directTransferVisit = it }
+        }
+        visit.lastPendingSeenAt = SystemClock.elapsedRealtime()
+        return showDirectTransfer(visit)
+    }
+
+    private fun showCompletedDirectTransfer(
+        windowId: Int,
+        key: String,
+        receipt: PaymentCandidate,
+        identity: String?,
+    ): String? {
+        val current = directTransferVisit
+        val repeat = current?.receipt?.fingerprint == receipt.fingerprint
+        val followsPending = current?.lastPendingSeenAt?.let { seenAt ->
+            val sameTransfer = if (current.identity != null || identity != null) {
+                current.identity != null && current.identity == identity
+            } else {
+                current.pendingWindowId == windowId && SystemClock.elapsedRealtime() - seenAt <= DIRECT_TRANSFER_TRANSITION_MILLIS
+            }
+            val matchAmount = current.preview.amountMinor == receipt.amountMinor ||
+                (current.preview.amountMinor == 0L && identity != null && current.identity == identity)
+            current.receipt == null && matchAmount && sameTransfer
+        } == true
+        val visit = if (current != null && (repeat || followsPending)) current else {
+            clearDirectTransfer()
+            DirectTransferVisit(windowId, key, receipt, identity).also { directTransferVisit = it }
+        }
+        visit.receipt = receipt
+        visit.receiptWindowId = windowId
+        handler.removeCallbacks(watchDirectTransfer)
+        if (visit.shown) {
+            if (!followsPending) return null
+            if (PaymentOverlay.completeDirectWeChatTransfer(visit.preview.fingerprint, receipt)) {
+                Diagnostics.checkoutStatus = "微信：转账已到账，可直接保存"
+                return null
+            }
+            // The preview may have been dismissed to reach WeChat's own collect button.
+            visit.shown = false
+        }
+        if (!visit.checkedReceipt && visit.checking?.isActive != true) {
+            visit.checking = scope.launch {
+                try {
+                    val state = LedgerDatabase.get(applicationContext).paymentInboxDao().paymentScanState(receipt.fingerprint)
+                    if (directTransferVisit !== visit) return@launch
+                    visit.handled = state != null && (!state.pending || state.archived || state.confirmed)
+                    visit.checkedReceipt = true
+                    if (!visit.handled && ready()) showDirectTransfer(visit)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    Diagnostics.checkoutStatus = "微信：暂时无法检查这笔收款"
+                }
+            }
+        }
+        if (visit.handled || visit.shown) return null
+        return if (visit.checkedReceipt) showDirectTransfer(visit) else "微信：正在检查这笔收款"
+    }
+
+    private fun showDirectTransfer(visit: DirectTransferVisit): String? {
+        if (visit.shown) return null
+        val shown = PaymentOverlay.showDirectWeChatTransfer(
+            applicationContext, visit.preview.fingerprint, visit.preview, visit.receipt,
+        ) { isDirectTransferPageVisible(visit) }
+        if (!shown) return "微信：已识别收款，暂未显示记账弹窗"
+        visit.shown = true
+        if (visit.receipt == null) {
+            visit.watchUntil = SystemClock.elapsedRealtime() + DIRECT_TRANSFER_WATCH_MILLIS
+            Diagnostics.checkoutStatus = "微信：已打开收款记账弹窗，等待到账"
+            handler.removeCallbacks(watchDirectTransfer)
+            handler.postDelayed(watchDirectTransfer, DIRECT_TRANSFER_WINDOW_CHECK_MILLIS)
+        } else {
+            Diagnostics.checkoutStatus = "微信：转账已到账，可直接保存"
+        }
+        return null
+    }
+
+    private fun isDirectTransferPageVisible(visit: DirectTransferVisit): Boolean {
+        if (!ready() || directTransferVisit !== visit) return false
+        val frame = readWeChatFrame() ?: return false
+        val now = System.currentTimeMillis()
+        val receipt = visit.receipt
+        return if (receipt == null) {
+            frame.windowId == visit.pendingWindowId && frame.scope.page != WeChatPaymentPage.RED_PACKET &&
+                readPendingWeChatTransfer(frame, incomingTransferFields(frame), now, visit.key)
+                    ?.fingerprint == visit.preview.fingerprint
+        } else {
+            frame.windowId == visit.receiptWindowId && recognizeWeChatPaymentPage(
+                PaymentSources.WECHAT, frame.labels, now, visit.key, requireCompleteReceipt = frame.scope.page == null,
+            )?.fingerprint == receipt.fingerprint
+        }
+    }
+
+    private fun checkDirectTransferWindow() {
+        val visit = directTransferVisit ?: return
+        if (!ready()) {
+            clearDirectTransfer()
+            return
+        }
+        if (SystemClock.elapsedRealtime() >= visit.watchUntil) return
+        if (visit.receipt == null) inspectWeChatForeground()
+        if (directTransferVisit === visit && visit.receipt == null) {
+            handler.postDelayed(watchDirectTransfer, DIRECT_TRANSFER_WINDOW_CHECK_MILLIS)
+        }
+    }
+
+    private fun clearDirectTransfer() {
+        handler.removeCallbacks(watchDirectTransfer)
+        val visit = directTransferVisit ?: return
+        directTransferVisit = null
+        visit.checking?.cancel()
+        PaymentOverlay.dismissDirectWeChatTransfer()
+    }
+
+    private fun showWeChatPacketList(visit: WeChatPageVisit, amount: Long, earlierWrite: Job?) {
+        if (visit.presented || visit.packetWrite?.isActive == true) return
+        val canShow = { isWeChatPacketListVisible(visit, amount) }
+        visit.packetWrite = scope.launch {
+            try {
+                earlierWrite?.join()
+                if (!canShow()) return@launch
+                val prior = WeChatPacketPrompts.matching(amount)
+                val pending = prior?.let {
+                    LedgerDatabase.get(applicationContext).paymentInboxDao().pendingCandidate(it.fingerprint)
+                }
+                if (!canShow()) return@launch
+                if (prior == null || (prior.direction == "INCOME" && pending != null)) {
+                    val status = showWeChatPageEditor(visit, amount, System.currentTimeMillis())
+                    if (status != null) Diagnostics.checkoutStatus = status
+                } else if (pending != null) {
+                    deliverWeChatPacket(visit, pending, canShow)
+                } else {
+                    visit.presented = true
+                    Diagnostics.checkoutStatus = "微信：这笔红包已处理"
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (canShow()) Diagnostics.checkoutStatus = "微信：暂时无法读取红包账单"
+            }
+        }
+    }
+
+    private fun isWeChatPacketListVisible(visit: WeChatPageVisit, amount: Long): Boolean {
+        if (!ready() || wechatPageVisit !== visit) return false
+        val frame = readWeChatFrame() ?: return false
+        return frame.windowId == visit.windowId && weChatClaimedPacketListAmount(frame.labels) == amount
     }
 
     private fun inspectWindowEvent(packageName: String, event: AccessibilityEvent) {
@@ -188,14 +857,7 @@ class CheckoutScreenService : AccessibilityService() {
         if (!ready()) return
         val (windowId, labels) = try {
             val root = rootInActiveWindow ?: return
-            if (packageName == PaymentSources.WECHAT) {
-                if (root.windowId != wechatReceiptWindowId) {
-                    @Suppress("DEPRECATION")
-                    root.recycle()
-                    return
-                }
-                root.windowId to readLabels(root, packageName, WECHAT_RECEIPT_NODE_LIMIT, WECHAT_RECEIPT_LABEL_LIMIT)
-            } else root.windowId to readLabels(root, packageName, MAX_NODES, MAX_LABELS)
+            root.windowId to readLabels(root, packageName, MAX_NODES, MAX_LABELS)
         } catch (_: RuntimeException) {
             return
         }
@@ -267,7 +929,12 @@ class CheckoutScreenService : AccessibilityService() {
         val reference = observation.candidate.fingerprint.takeIf {
             it.substringBefore(':') in STABLE_REFERENCE_KINDS
         }
-        val distinctResult = startsNewCheckoutVisit(
+        val incomingCandidate = observation.candidate
+        val changedPaymentResult = packageName in TYPED_RESULT_PACKAGES && current.candidate?.let {
+            it.direction != incomingCandidate.direction || it.eventKind != incomingCandidate.eventKind ||
+                it.amountMinor > 0L && incomingCandidate.amountMinor > 0L && it.amountMinor != incomingCandidate.amountMinor
+        } == true
+        val distinctResult = changedPaymentResult || startsNewCheckoutVisit(
             current.kind, kind, current.reference, reference, current.leftResult, now - current.lastResultAt,
         )
         val visit = if (distinctResult) Visit().also { visits[packageName] = it } else current
@@ -327,17 +994,18 @@ class CheckoutScreenService : AccessibilityService() {
                     val candidate = visit.candidate ?: break
                     if (candidate == visit.persisted) break
                     val first = visit.persisted == null
-                    val changed = if (first) inbox.offerScreenPayment(candidate) else inbox.enrichScreenPayment(candidate)
+                    val added = if (first) inbox.offerScreenPayment(candidate) else inbox.enrichScreenPayment(candidate)
                     visit.persisted = candidate
                     if (!ready()) break
-                    if (first && changed) {
-                        val resultType = if (candidate.direction == "INCOME") "收款" else "付款"
-                        Diagnostics.checkoutStatus = "${candidate.channel}：已识别${resultType}结果，生成待确认账单"
+                    if (first && added) {
+                        Diagnostics.checkoutStatus = "${candidate.channel}：已生成待确认账单"
                         if (Diagnostics.enabled) Diagnostics.add("${candidate.channel}：已提交页面记账面板")
                         PaymentOverlay.deliver(applicationContext, candidate, PaymentPromptOrigin.CHECKOUT_SCREEN) {
-                            if (ready() && alertsEnabled) PaymentAlertNotification.show(applicationContext, candidate)
+                            if (ready() && alertsEnabled) {
+                                PaymentAlertNotification.show(applicationContext, candidate)
+                            }
                         }
-                    } else if (!first && changed) {
+                    } else if (!first && added) {
                         Diagnostics.checkoutStatus = "${candidate.channel}：已补充待确认账单"
                         PaymentOverlay.enrichCheckout(candidate)
                     } else if (first) {
@@ -378,6 +1046,8 @@ class CheckoutScreenService : AccessibilityService() {
         packageName: String,
         nodeLimit: Int,
         labelLimit: Int,
+        wechatScope: WeChatReadScope? = null,
+        onPrivateFields: (() -> Unit)? = null,
     ): List<String> {
         if (root == null) return emptyList()
         val stack = ArrayDeque<AccessibilityNodeInfo>()
@@ -390,18 +1060,28 @@ class CheckoutScreenService : AccessibilityService() {
                 val node = stack.removeLast()
                 visited++
                 try {
-                    if (node.packageName?.toString() != packageName || node.isPassword || node.isEditable ||
-                        (Build.VERSION.SDK_INT >= 34 && node.isAccessibilityDataSensitive)
-                    ) continue
-                    if (node.isVisibleToUser) {
-                        val label = node.text?.takeUnless(CharSequence::isBlank) ?: node.contentDescription
-                        if (label != null && label.length <= MAX_LABEL_LENGTH) {
-                            val value = label.toString().trim()
-                            val receiptIdentifier = packageName == PaymentSources.WECHAT &&
-                                labels.lastOrNull()?.let(::isWeChatTransferReceiptIdField) == true &&
-                                isWeChatTransferReceiptIdValue(value)
-                            if (value.isNotEmpty() && (packageName != PaymentSources.WECHAT ||
-                                    isWeChatTransferReceiptLabel(value) || receiptIdentifier)) labels.add(value)
+                    val nodePackage = node.packageName?.toString()
+                    val privateInput = node.isPassword || node.isEditable
+                    val sensitive = Build.VERSION.SDK_INT >= 34 && node.isAccessibilityDataSensitive
+                    if (nodePackage != packageName && (wechatScope == null || nodePackage != null)) continue
+                    if (wechatScope != null && node.isVisibleToUser) {
+                        if (privateInput || sensitive) onPrivateFields?.invoke()
+                        if (node.isPassword || (wechatScope.page == null && privateInput)) return emptyList()
+                    }
+                    if (privateInput || sensitive) continue
+                    if (node.isVisibleToUser && nodePackage == packageName) {
+                        if (wechatScope == null) {
+                            val label = node.text?.takeUnless(CharSequence::isBlank) ?: node.contentDescription
+                            if (label != null && label.isNotBlank() && label.length <= MAX_LABEL_LENGTH) {
+                                labels.add(label.toString().trim())
+                            }
+                        } else {
+                            for (raw in listOfNotNull(node.text, node.contentDescription).distinct()) {
+                                for (label in weChatPaymentLabels(wechatScope.page, raw.toString(), labels.lastOrNull())) {
+                                    if (labels.size == labelLimit) break
+                                    if (label != labels.lastOrNull()) labels.add(label)
+                                }
+                            }
                         }
                     }
                     val capacity = nodeLimit - visited - stack.size
@@ -424,13 +1104,26 @@ class CheckoutScreenService : AccessibilityService() {
         const val MAX_LABEL_LENGTH = 144
         const val EVENT_NODE_LIMIT = 120
         const val EVENT_LABEL_LIMIT = 48
-        const val WECHAT_RECEIPT_NODE_LIMIT = 160
-        const val WECHAT_RECEIPT_LABEL_LIMIT = 48
+        const val WECHAT_RECEIPT_NODE_LIMIT = 320
+        const val WECHAT_RECEIPT_LABEL_LIMIT = 72
+        val WECHAT_READ_DELAYS = longArrayOf(25L, 120L, 280L, 550L, 900L)
+        const val DIRECT_TRANSFER_WINDOW_CHECK_MILLIS = 500L
+        const val DIRECT_TRANSFER_TRANSITION_MILLIS = 3_000L
+        const val DIRECT_TRANSFER_WATCH_MILLIS = 120_000L
+        const val EVENT_FIELDS_MILLIS = 700L
+        const val WECHAT_PAGE_DEPARTURE_MILLIS = 250L
+        const val WECHAT_PAGE_WATCH_INTERVAL_MILLIS = 800L
+        const val WECHAT_PAGE_WATCH_MILLIS = 45_000L
+        const val WECHAT_PACKET_REPEAT_MILLIS = 120_000L
+        val WECHAT_PAGE_CHROME = setOf("返回", "关闭", "更多")
+        const val FOREGROUND_WINDOW_CHANGES = AccessibilityEvent.WINDOWS_CHANGE_ADDED or AccessibilityEvent.WINDOWS_CHANGE_REMOVED or
+            AccessibilityEvent.WINDOWS_CHANGE_ACTIVE or AccessibilityEvent.WINDOWS_CHANGE_FOCUSED
         const val FAST_READ_INTERVAL_MILLIS = 45L
         const val WINDOW_SETTLE_MILLIS = 55L
         const val AMOUNT_WAIT_MILLIS = 300L
         const val REARM_MILLIS = 800L
-        val STABLE_REFERENCE_KINDS = setOf("transaction", "checkout-order", "wechat-receipt")
+        val STABLE_REFERENCE_KINDS = setOf("transaction", "checkout-order", "wechat-receipt", "wechat-receipt-time")
+        val TYPED_RESULT_PACKAGES = setOf(PaymentSources.WECHAT, PaymentSources.ALIPAY)
         val checkoutButtons = setOf("提交订单", "立即支付", "确认支付", "确认付款", "去支付", "确认并支付")
     }
 }

@@ -18,11 +18,7 @@ object PaymentAlertNotification {
     private const val NOTIFICATION_ID = 1
 
     fun show(context: Context, candidate: PaymentCandidate): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) return false
-        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
+        if (!canPostNotifications(context)) return false
 
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
         val appName = context.getString(R.string.app_name)
@@ -68,6 +64,12 @@ object PaymentAlertNotification {
             false
         }
     }
+
+    private fun canPostNotifications(context: Context): Boolean =
+        (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED) &&
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
 
     fun dismiss(context: Context, fingerprint: String) {
         context.getSystemService(NotificationManager::class.java)?.cancel(fingerprint, NOTIFICATION_ID)

@@ -59,6 +59,10 @@ data class CheckoutPaymentMatch(
     val fundingHint: String,
 )
 
+internal data class ScreenPaymentOffer(val added: Boolean, val pending: PaymentCandidate?)
+
+private data class PersistedOffer(val added: Boolean, val fingerprint: String)
+
 private const val NOTIFICATION_SOURCE = 1
 private const val SCREEN_SOURCE = 2
 private const val CHECKOUT_MATCH_WINDOW_MILLIS = 12_000L
@@ -129,24 +133,40 @@ abstract class PaymentInboxDao {
 
     @Transaction
     open suspend fun offer(candidate: PaymentCandidate): Boolean =
-        offerCandidate(candidate, NOTIFICATION_SOURCE)
+        offerCandidate(candidate, NOTIFICATION_SOURCE).added
 
     @Transaction
     open suspend fun offerScreenPayment(candidate: PaymentCandidate): Boolean =
-        offerCandidate(candidate, SCREEN_SOURCE)
+        offerCandidate(candidate, SCREEN_SOURCE).added
+
+    @Transaction
+    internal open suspend fun offerScreenPaymentWithPending(candidate: PaymentCandidate): ScreenPaymentOffer {
+        val offer = offerCandidate(candidate, SCREEN_SOURCE)
+        val pending = pendingCandidate(offer.fingerprint)?.takeIf {
+            it.channel == candidate.channel && it.direction == candidate.direction &&
+                it.eventKind == candidate.eventKind &&
+                (it.amountMinor == 0L || candidate.amountMinor == 0L || it.amountMinor == candidate.amountMinor)
+        }
+        return ScreenPaymentOffer(offer.added, pending)
+    }
+
+    internal suspend fun pendingCandidate(fingerprint: String): PaymentCandidate? =
+        findPendingCandidate(fingerprint)?.asCandidate()
 
     @Transaction
     open suspend fun enrichScreenPayment(candidate: PaymentCandidate): Boolean {
         if (!candidate.fromCheckoutScreen || candidate.simulated ||
             candidate.direction != "EXPENSE" || candidate.eventKind != "PAYMENT"
         ) return false
+        val hint = candidate.fundingHint
         val supportedHint = when (candidate.channel) {
-            "美团" -> "MEITUAN_MONTHLY"
-            "抖音" -> "DOUYIN_MONTHLY"
-            "支付宝" -> "HUABEI"
-            else -> return false
+            "美团" -> hint.isEmpty() || hint == "MEITUAN_MONTHLY"
+            "抖音" -> hint.isEmpty() || hint == "DOUYIN_MONTHLY"
+            "支付宝" -> hint in alipayFundingHints ||
+                (hint.startsWith("CARD:") && walletFundingCaption(hint) != null)
+            else -> false
         }
-        if (candidate.fundingHint.isNotEmpty() && candidate.fundingHint != supportedHint) return false
+        if (!supportedHint) return false
 
         val updated = fillPendingScreenDetails(
             candidate.fingerprint, candidate.channel, candidate.amountMinor,
@@ -162,7 +182,7 @@ abstract class PaymentInboxDao {
         deleteExpiredCheckoutMatches(System.currentTimeMillis() - CHECKOUT_MATCH_WINDOW_MILLIS)
     }
 
-    private suspend fun offerCandidate(candidate: PaymentCandidate, source: Int): Boolean {
+    private suspend fun offerCandidate(candidate: PaymentCandidate, source: Int): PersistedOffer {
         val inserted = insertCandidate(
             PaymentInboxRecord(
                 fingerprint = candidate.fingerprint,
@@ -183,16 +203,17 @@ abstract class PaymentInboxDao {
             // Exact transaction identities already dedupe. If both sources reported the same
             // identity, do not leave the first marker available to pair with a later purchase.
             consumeExactCheckoutMatch(candidate.fingerprint, source)
-            return false
+            return PersistedOffer(false, candidate.fingerprint)
         }
-        if (!candidate.isCheckoutMatchable()) return true
+        val offered = PersistedOffer(true, candidate.fingerprint)
+        if (!candidate.isCheckoutMatchable()) return offered
 
         val now = System.currentTimeMillis()
         val oldest = now - CHECKOUT_MATCH_WINDOW_MILLIS
         deleteExpiredCheckoutMatches(oldest)
-        if (candidate.paidAtMillis !in oldest..now) return true
+        if (candidate.paidAtMillis !in oldest..now) return offered
 
-        val signature = checkoutSignature(candidate.channel, candidate.amountMinor)
+        val signature = candidate.checkoutSignature()
         val otherSource = if (source == SCREEN_SOURCE) NOTIFICATION_SOURCE else SCREEN_SOURCE
         val other = findCheckoutMatches(
             signature = signature,
@@ -206,7 +227,7 @@ abstract class PaymentInboxDao {
             // Keep a tombstone for repeat deliveries of the second source's fingerprint.
             resolve(candidate.fingerprint)
             deleteCheckoutMatch(other.fingerprint)
-            return false
+            return PersistedOffer(false, other.fingerprint)
         }
         insertCheckoutMatch(
             CheckoutPaymentMatch(
@@ -217,7 +238,7 @@ abstract class PaymentInboxDao {
                 fundingHint = candidate.fundingHint,
             ),
         )
-        return true
+        return offered
     }
 
     suspend fun ignore(fingerprint: String): Boolean = resolve(fingerprint) != 0
@@ -247,6 +268,9 @@ abstract class PaymentInboxDao {
         """,
     )
     internal abstract suspend fun paymentScanState(fingerprint: String): PaymentScanState?
+
+    @Query("SELECT * FROM payment_inbox WHERE fingerprint = :fingerprint AND pending = 1 AND archived = 0")
+    protected abstract suspend fun findPendingCandidate(fingerprint: String): PaymentInboxRecord?
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     protected abstract suspend fun insertCandidate(record: PaymentInboxRecord): Long
@@ -327,12 +351,23 @@ abstract class PaymentInboxDao {
     protected abstract suspend fun resolve(fingerprint: String): Int
 }
 
-private fun PaymentCandidate.isCheckoutMatchable(): Boolean =
-    !simulated && amountMinor > 0L && direction == "EXPENSE" && eventKind == "PAYMENT" &&
-        (channel == "美团" || channel == "抖音" ||
-            (channel == "支付宝" && (fundingHint == "HUABEI" ||
-                (!fromCheckoutScreen && fundingHint.isEmpty()))))
+private val alipayFundingHints = setOf("", "HUABEI", "ALIPAY_BALANCE", "YUEBAO")
 
-private fun checkoutSignature(channel: String, amountMinor: Long): String =
-    MessageDigest.getInstance("SHA-256").digest("$channel:$amountMinor".toByteArray(Charsets.UTF_8))
+private fun PaymentCandidate.isCheckoutMatchable(): Boolean {
+    if (simulated || amountMinor <= 0L || (direction != "EXPENSE" && direction != "INCOME")) return false
+    return when (channel) {
+        "美团", "抖音" -> direction == "EXPENSE" && eventKind == "PAYMENT"
+        "支付宝" -> eventKind == "PAYMENT" && (!reviewRequired ||
+            (direction == "EXPENSE" && (fundingHint == "HUABEI" || (!fromCheckoutScreen && fundingHint.isEmpty()))))
+        "微信支付" -> !reviewRequired && (eventKind == "TRANSFER" || eventKind == "RED_PACKET")
+        else -> false
+    }
+}
+
+private fun PaymentCandidate.checkoutSignature(): String {
+    // Existing outgoing-payment markers can still be matched when the app upgrades mid-payment.
+    val key = if (direction == "EXPENSE" && eventKind == "PAYMENT") "$channel:$amountMinor"
+        else "$channel:$amountMinor:$direction:$eventKind"
+    return MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+}

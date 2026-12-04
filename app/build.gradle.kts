@@ -6,6 +6,24 @@ plugins {
     id("androidx.room")
 }
 
+val releaseSigningNames = listOf(
+    "ANDROID_KEYSTORE_PATH",
+    "ANDROID_STORE_PASSWORD",
+    "ANDROID_KEY_ALIAS",
+    "ANDROID_KEY_PASSWORD",
+)
+val releaseSigning = releaseSigningNames.associateWith { providers.environmentVariable(it).orNull }
+val missingReleaseSigning = releaseSigningNames.filter { releaseSigning[it].isNullOrBlank() }
+val verifyReleaseSigningInputs = tasks.register("verifyReleaseSigningInputs") {
+    doLast {
+        check(missingReleaseSigning.isEmpty()) {
+            "Release signing requires these environment variables: ${missingReleaseSigning.joinToString()}."
+        }
+        val keystore = file(requireNotNull(releaseSigning.getValue("ANDROID_KEYSTORE_PATH")))
+        check(keystore.isFile && keystore.canRead()) { "The Release keystore file is missing or unreadable." }
+    }
+}
+
 android {
     namespace = "com.smartledger.prototype"
     compileSdk = 35
@@ -14,8 +32,32 @@ android {
         applicationId = "com.smartledger.prototype"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "1.0.0"
+        versionCode = 37
+        versionName = "1.1.0"
+        val releaseRepository = providers.gradleProperty("yuukachanReleaseRepository").get()
+        require(releaseRepository.matches(Regex("[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")))
+        buildConfigField("String", "RELEASE_REPOSITORY", "\"$releaseRepository\"")
+    }
+
+    signingConfigs {
+        if (missingReleaseSigning.isEmpty()) {
+            create("release") {
+                storeFile = file(requireNotNull(releaseSigning.getValue("ANDROID_KEYSTORE_PATH")))
+                // The historical Yuukachan store is PKCS12. CI probes the restored file before building.
+                storeType = "PKCS12"
+                storePassword = releaseSigning.getValue("ANDROID_STORE_PASSWORD")
+                keyAlias = releaseSigning.getValue("ANDROID_KEY_ALIAS")
+                keyPassword = releaseSigning.getValue("ANDROID_KEY_PASSWORD")
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            signingConfig = signingConfigs.findByName("release")
+        }
     }
 
     buildFeatures {
@@ -33,6 +75,10 @@ android {
     }
 }
 
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    dependsOn(verifyReleaseSigningInputs)
+}
+
 room {
     schemaDirectory("$projectDir/schemas")
 }
@@ -45,4 +91,6 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("androidx.room:room-runtime:2.7.2")
     ksp("androidx.room:room-compiler:2.7.2")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

@@ -121,6 +121,51 @@ object PaymentRecognition {
     private val otherAmount = Regex("""[¥￥]|[0-9][ \t]*元""")
     private val otherIntent = Regex("""退款|退回|退货|转账|收款成功|收款到账|充值|提现|还款|结清|逾期|待支付|未支付|支付中|支付失败""")
 
+    private enum class CompletedReceiptKind(val direction: String, val eventKind: String, status: String) {
+        ALIPAY_INCOME("INCOME", "PAYMENT", "(?:(?:你|您)已(?:成功)?收款|(?:支付宝)?收款(?:成功|到账)|(?:你|您)已收到(?:一笔)?付款)"),
+        ALIPAY_EXPENSE("EXPENSE", "PAYMENT", "(?:(?:你|您)已(?:成功)?(?:支付|付款)|(?:支付宝)?(?:支付|付款|消费)成功)"),
+        WECHAT_TRANSFER_INCOME("INCOME", "TRANSFER", "(?:(?:微信)?转账(?:已到账|到账|已收款|收款成功)|(?:你|您)已(?:成功)?收取(?:一笔)?转账|(?:你|您)已(?:成功)?收款)"),
+        WECHAT_TRANSFER_EXPENSE("EXPENSE", "TRANSFER", "(?:对方已收款|(?:微信)?转账已转出|(?:你|您)已成功转出)"),
+        WECHAT_PACKET_INCOME("INCOME", "RED_PACKET", "(?:(?:微信)?红包(?:已到账|到账|已领取|领取成功)|(?:你|您)?(?:已(?:成功)?领取|成功领取)(?:一[个份笔])?(?:微信)?红包)"),
+        WECHAT_PACKET_EXPENSE("EXPENSE", "RED_PACKET", "(?:(?:微信)?红包发送成功|(?:你|您)?已成功发送(?:一[个份笔])?(?:微信)?红包)");
+
+        val opening = Regex(
+            """$status(?:[ \t]*[:：]?[ \t]*(?:[¥￥][ \t]*($ALIPAY_REMINDER_AMOUNT)[ \t]*元?|($ALIPAY_REMINDER_AMOUNT)[ \t]*元))?""",
+        )
+    }
+    private val alipayReceiptKinds = listOf(CompletedReceiptKind.ALIPAY_INCOME, CompletedReceiptKind.ALIPAY_EXPENSE)
+    private val wechatReceiptKinds = listOf(
+        CompletedReceiptKind.WECHAT_TRANSFER_INCOME, CompletedReceiptKind.WECHAT_TRANSFER_EXPENSE,
+        CompletedReceiptKind.WECHAT_PACKET_INCOME, CompletedReceiptKind.WECHAT_PACKET_EXPENSE,
+    )
+    private val alipayReceiptHeadings = setOf(
+        "支付宝", "支付宝收款", "支付宝收款成功", "收款提醒", "收款成功", "收款到账", "到账通知",
+        ALIPAY_TRANSACTION_TITLE,
+    )
+    private val wechatReceiptHeadings = setOf(
+        WECHAT_PAYMENT_TITLE, "微信支付凭证", "微信转账", "微信红包",
+        "转账到账通知", "转账收款通知", "红包到账通知", "红包领取通知",
+    )
+    private val receiptLineBreak = Regex("""[。!！;；\r\n]+|[,，](?![0-9])|(?<!\.)\.(?![0-9.])""")
+    private val receiptAmountField = Regex(
+        """(?:收款金额|到账金额|转账金额|红包金额|$AMOUNT_LABEL)[ \t]*[:：][ \t]*[¥￥]?[ \t]*($ALIPAY_REMINDER_AMOUNT)[ \t]*元?""",
+    )
+    private val receiptCurrencyAmount = Regex(
+        """(?:[¥￥][ \t]*($ALIPAY_REMINDER_AMOUNT)[ \t]*元?|($ALIPAY_REMINDER_AMOUNT)[ \t]*元)""",
+    )
+    private val alipayCredited = Regex(
+        """(?:款项|资金)?已(?:转入|存入)(?:支付宝)?余额(?:[ \t]+做生意收钱提现免费[ \t]*>>)?""",
+    )
+    private val wechatCredited = Regex("""(?:款项|资金)?已(?:转入|存入)(?:微信)?零钱""")
+    private val receiptAuxiliaryField = Regex(
+        """(?:付款方|收款方|转账方|付款时间|收款时间|到账时间|领取时间|转账时间|交易时间)[ \t]*[:：][ \t]*(.{1,48})""",
+    )
+    private val offerOrReceiptConflict = Regex(
+        """退款|退回|未(?:到账|收款|领取|付款)|待(?:确认|收款|领取|付款)|失败|取消|邀请|优惠|抽奖|领取奖励""",
+    )
+
+    private val receiptAmountLabels = Regex("""(?:收款金额|到账金额|转账金额|红包金额|$AMOUNT_LABEL)[ \t]*[:：]""")
+
     private sealed interface BodyResult {
         data class Matched(
             val amountMinor: Long,
@@ -128,6 +173,8 @@ object PaymentRecognition {
             val transactionId: String?,
             val fundingHint: String = "",
             val reviewRequired: Boolean = false,
+            val direction: String = "EXPENSE",
+            val eventKind: String = "PAYMENT",
         ) : BodyResult
         enum class Rejected(val reason: String) : BodyResult {
             Status("未确认成功状态"),
@@ -157,8 +204,9 @@ object PaymentRecognition {
         text: String,
         notificationKey: String,
         postedAtMillis: Long,
+        sender: String? = null,
     ): PaymentCandidate? =
-        recognizeNotification(packageName, title, text, notificationKey, postedAtMillis, messageOnly = true)
+        recognizeNotification(packageName, title, text, notificationKey, postedAtMillis, messageOnly = true, receiptSender = sender)
 
     /** Messaging and group summaries may carry a provider receipt, but cannot use loose text matching. */
     internal fun fromAutomaticDebit(
@@ -183,25 +231,40 @@ object PaymentRecognition {
         messageOnly: Boolean,
         debitOnly: Boolean = false,
         debitSender: String? = null,
+        receiptSender: String? = null,
     ): PaymentCandidate? {
         val channel = PaymentSources.channel(packageName) ?: return null
         if (postedAtMillis <= 0 || title.length > 64 || text.length > MAX_NOTIFICATION_LENGTH) return null
         if (messageOnly && installmentFundingForSource(packageName) != null) return null
 
         val debit = if (messageOnly) null else parseAutomaticDebit(packageName, title, text, debitSender)
-        val parsed = debit ?: if (debitOnly) return null else parseBody(packageName, title, text)
+        val parsed = debit ?: if (debitOnly) return null else {
+            val ordinary = parseBody(packageName, title, text)
+            if (ordinary is BodyResult.Matched || ordinary == BodyResult.Rejected.Contradiction) {
+                ordinary
+            } else {
+                when (val receipt = parseCompletedReceipt(packageName, title, text, messageOnly, receiptSender)) {
+                    null -> ordinary
+                    is BodyResult.Rejected -> return null
+                    is BodyResult.Matched -> receipt
+                }
+            }
+        }
         if (parsed == BodyResult.Rejected.Contradiction) return null
         val strict = parsed as? BodyResult.Matched
         if (debitOnly && strict == null) return null
         val evidence = if (strict == null) {
-            detectMoneyEvidence(packageName, title, text, messageOnly) ?: return null
+            detectMoneyEvidence(packageName, title, text, messageOnly)?.takeUnless {
+                (packageName == WECHAT && it.eventKind != "PAYMENT") ||
+                    (packageName == ALIPAY && it.direction != "EXPENSE")
+            } ?: return null
         } else {
             null
         }
         val amountMinor = strict?.amountMinor ?: checkNotNull(evidence).amountMinor
         val merchant = strict?.merchant.orEmpty()
-        val eventKind = evidence?.eventKind ?: "PAYMENT"
-        val direction = evidence?.direction ?: "EXPENSE"
+        val eventKind = strict?.eventKind ?: checkNotNull(evidence).eventKind
+        val direction = strict?.direction ?: checkNotNull(evidence).direction
         val transactionId = strict?.transactionId
         val fingerprint = if (transactionId != null) {
             fingerprint("transaction", packageName, transactionId)
@@ -209,21 +272,22 @@ object PaymentRecognition {
             if (notificationKey.isBlank()) return null
             // Limit collisions if Android reuses a notification slot for a later event.
             val timeBucket = postedAtMillis / FIVE_MINUTES_MILLIS
-            if (eventKind == "PAYMENT") {
-                fingerprint("notification", packageName, notificationKey, amountMinor.toString(), merchant, timeBucket.toString())
-            } else {
-                fingerprint("notification", packageName, notificationKey, eventKind, amountMinor.toString(), timeBucket.toString())
+            when {
+                eventKind != "PAYMENT" ->
+                    fingerprint("notification", packageName, notificationKey, eventKind, amountMinor.toString(), timeBucket.toString())
+                direction == "INCOME" ->
+                    fingerprint("notification", packageName, notificationKey, direction, amountMinor.toString(), timeBucket.toString())
+                else ->
+                    fingerprint("notification", packageName, notificationKey, amountMinor.toString(), merchant, timeBucket.toString())
             }
         }
-        val fundingHint = if (messageOnly || direction != "EXPENSE") {
-            ""
-        } else {
-            val inferredHint = strict?.fundingHint ?: fallbackFundingHint(packageName, text)
-            if (strict == null && isInstallmentFunding(inferredHint) && (amountMinor == 0L || eventKind != "PAYMENT")) {
-                ""
-            } else {
-                inferredHint
-            }
+        val fundingHint = when {
+            strict != null && direction == "INCOME" -> strict.fundingHint
+            messageOnly || direction != "EXPENSE" -> ""
+            strict != null -> strict.fundingHint
+            else -> fallbackFundingHint(packageName, text).takeUnless {
+                isInstallmentFunding(it) && (amountMinor == 0L || eventKind != "PAYMENT")
+            }.orEmpty()
         }
         return PaymentCandidate(
             amountMinor, merchant, channel, postedAtMillis, fingerprint,
@@ -241,8 +305,95 @@ object PaymentRecognition {
 
     /** Returns a fixed status for diagnostics without reporting any notification values. */
     fun rejectionReason(packageName: String, title: String, text: String): String =
-        ((parseAutomaticDebit(packageName, title, text, null) ?: parseBody(packageName, title, text)) as? BodyResult.Rejected)?.reason
+        ((parseAutomaticDebit(packageName, title, text, null)
+            ?: parseCompletedReceipt(packageName, title, text, messageOnly = false, sender = null)
+            ?: parseBody(packageName, title, text)) as? BodyResult.Rejected)?.reason
             ?: BodyResult.Rejected.Format.reason
+
+    internal fun hasConflictingReceiptLayout(packageName: String, title: String, text: String): Boolean =
+        parseCompletedReceipt(packageName, title, text, messageOnly = false, sender = null) ==
+            BodyResult.Rejected.Contradiction
+
+    private fun parseCompletedReceipt(
+        packageName: String,
+        title: String,
+        text: String,
+        messageOnly: Boolean,
+        sender: String?,
+    ): BodyResult? {
+        val (kinds, providerHeadings) = when (packageName) {
+            ALIPAY -> alipayReceiptKinds to alipayReceiptHeadings
+            WECHAT -> wechatReceiptKinds to wechatReceiptHeadings
+            else -> return null
+        }
+        if (messageOnly && (sender == null || sender.trim() !in providerHeadings)) return null
+        val heading = normalizeReceiptText(title).trimEnd('.', '。', '!', '！')
+        val headingOpening = receiptOpening(kinds, heading)
+        if (headingOpening == null && heading !in providerHeadings) return null
+        val body = normalizeReceiptText(text)
+        val fields = receiptLineBreak.split(body).map(String::trim).filter(String::isNotEmpty)
+        val bodyOpening = fields.firstOrNull()?.let { receiptOpening(kinds, it) }
+        val kind = headingOpening?.first ?: bodyOpening?.first ?: return null
+        if (headingOpening != null && bodyOpening != null && bodyOpening.first != kind) {
+            return BodyResult.Rejected.Contradiction
+        }
+        val remainder = if (bodyOpening != null) fields.drop(1) else fields
+        val amounts = listOfNotNull(headingOpening?.second, bodyOpening?.second).toMutableSet()
+        val transactionIds = mutableSetOf<String>()
+        val hints = mutableSetOf<String>()
+        var merchant = ""
+        for ((index, field) in remainder.withIndex()) {
+            val amount = receiptAmountField.matchEntire(field)?.groupValues?.get(1)
+                ?: receiptCurrencyAmount.matchEntire(field)?.groupValues?.drop(1)?.first(String::isNotEmpty)
+            val transaction = transactionLine.matchEntire(field)?.groupValues?.get(1)
+            val payee = merchantLine.matchEntire(field)?.groupValues?.get(1)
+            val method = methodLine.matchEntire(field)?.groupValues?.get(1)
+            when {
+                amount != null -> amounts.add(toMinorUnits(amount.replace(",", "")))
+                transaction != null -> transactionIds.add(transaction)
+                kind == CompletedReceiptKind.ALIPAY_INCOME && alipayCredited.matches(field) -> hints.add("ALIPAY_BALANCE")
+                kind.direction == "INCOME" && packageName == WECHAT && wechatCredited.matches(field) -> hints.add("WECHAT_BALANCE")
+                kind.direction == "EXPENSE" && method != null ->
+                    hints.add(fundingFromMethod(packageName, method) ?: return BodyResult.Rejected.Contradiction)
+                kind.direction == "EXPENSE" && payee != null && merchant.isEmpty() && isReceiptFieldValue(payee) -> merchant = payee
+                receiptAuxiliaryField.matchEntire(field)?.groupValues?.get(1)?.let(::isReceiptFieldValue) == true -> Unit
+                index == remainder.lastIndex && footerLine.matches(field) -> Unit
+                receiptAmountLabels.containsMatchIn(field) || otherAmount.containsMatchIn(field) ||
+                    offerOrReceiptConflict.containsMatchIn(field) -> return BodyResult.Rejected.Contradiction
+                else -> return BodyResult.Rejected.Format
+            }
+        }
+        if (amounts.size > 1 || transactionIds.size > 1 || hints.size > 1) return BodyResult.Rejected.Contradiction
+        val amountMinor = amounts.singleOrNull()?.takeIf { it > 0 } ?: return BodyResult.Rejected.Amount
+        // “已收款” alone also appears in ordinary merchant receipts and can be typed in chat.
+        if (kind == CompletedReceiptKind.WECHAT_TRANSFER_INCOME &&
+            listOf(heading, fields.firstOrNull().orEmpty()).none { "转账" in it } &&
+            "WECHAT_BALANCE" !in hints
+        ) return BodyResult.Rejected.Contradiction
+        return BodyResult.Matched(
+            amountMinor = amountMinor,
+            merchant = merchant,
+            transactionId = transactionIds.singleOrNull(),
+            fundingHint = hints.singleOrNull().orEmpty(),
+            direction = kind.direction,
+            eventKind = kind.eventKind,
+        )
+    }
+
+    private fun receiptOpening(kinds: List<CompletedReceiptKind>, text: String): Pair<CompletedReceiptKind, Long?>? {
+        for (kind in kinds) {
+            val match = kind.opening.matchEntire(text) ?: continue
+            val amount = match.groupValues[1].ifEmpty { match.groupValues[2] }
+            return kind to amount.takeIf(String::isNotEmpty)?.let { toMinorUnits(it.replace(",", "")) }
+        }
+        return null
+    }
+
+    private fun normalizeReceiptText(value: String): String = Normalizer.normalize(value, Normalizer.Form.NFKC).trim()
+
+    private fun isReceiptFieldValue(value: String): Boolean =
+        value.isNotBlank() && value.none(::isInvisibleControl) &&
+            !otherAmount.containsMatchIn(value) && !offerOrReceiptConflict.containsMatchIn(value)
 
     private fun parseAutomaticDebit(packageName: String, title: String, text: String, sender: String?): BodyResult? {
         val providerHeadings = debitHeadings[packageName] ?: return null
@@ -451,7 +602,7 @@ object PaymentRecognition {
     }
 
     /** Null means the labeled field is unsafe or malformed; blank means a valid but unknown method. */
-    private fun fundingFromMethod(packageName: String, value: String): String? {
+    internal fun fundingFromMethod(packageName: String, value: String): String? {
         val method = value.trim().removeSuffix("。").trimEnd()
         if (method.isBlank() || method.any(::isInvisibleControl) ||
             otherAmount.containsMatchIn(method) || otherIntent.containsMatchIn(method)

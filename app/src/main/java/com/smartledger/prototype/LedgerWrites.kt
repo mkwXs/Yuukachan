@@ -75,10 +75,74 @@ internal suspend fun LedgerDatabase.confirmPayment(
     entry: LedgerEntry,
     acknowledgedDuplicateId: String? = null,
 ): LedgerEntry? = withTransaction {
-    if (!paymentInboxDao().resolvePending(fingerprint)) return@withTransaction null
+    confirmPendingPayment(fingerprint, entry, acknowledgedDuplicateId)
+}
+
+internal suspend fun LedgerDatabase.saveConfirmedWeChatTransfer(
+    candidate: PaymentCandidate,
+    entry: LedgerEntry,
+    acknowledgedDuplicateId: String? = null,
+): LedgerEntry? = withTransaction {
+    require(candidate.isWeChatTransferReceipt() && candidate.fromCheckoutScreen && !candidate.simulated &&
+        candidate.amountMinor > 0L && candidate.paidAtMillis > 0L && candidate.fingerprint.isNotBlank())
+    require(entry.type == candidate.direction && entry.eventKind == candidate.eventKind &&
+        entry.channel == candidate.channel && entry.source != "SIMULATED")
+    registerAndConfirmWeChatPayment(candidate, entry, acknowledgedDuplicateId)
+}
+
+internal fun PaymentCandidate.isEditableWeChatPage(): Boolean =
+    channel == "微信支付" && fromCheckoutScreen && !simulated && amountMinor >= 0L &&
+        paidAtMillis > 0L && fingerprint.length in 1..128 && fingerprint.isNotBlank() &&
+        direction in setOf("", "INCOME", "EXPENSE") && eventKind in setOf("PAYMENT", "TRANSFER", "RED_PACKET")
+
+internal suspend fun LedgerDatabase.saveConfirmedWeChatPage(
+    candidate: PaymentCandidate,
+    entry: LedgerEntry,
+    acknowledgedDuplicateId: String? = null,
+): LedgerEntry? = withTransaction {
+    require(candidate.isEditableWeChatPage())
+    require(entry.type == "INCOME" || entry.type == "EXPENSE")
+    require(entry.amountMinor > 0L && entry.channel == candidate.channel && entry.eventKind == candidate.eventKind &&
+        entry.paidAtMillis == candidate.paidAtMillis && entry.source == "CHECKOUT_SCREEN")
+
+    val confirmed = candidate.copy(
+        amountMinor = entry.amountMinor,
+        direction = entry.type,
+        fundingHint = candidate.fundingHint.takeIf { entry.type == candidate.direction }.orEmpty(),
+        // A correction made in the form is not independent evidence for matching two sources.
+        reviewRequired = candidate.reviewRequired || entry.amountMinor != candidate.amountMinor ||
+            entry.type != candidate.direction,
+    )
+    val exactPending = paymentInboxDao().pendingCandidate(candidate.fingerprint)?.takeIf {
+        it.channel == candidate.channel && it.eventKind == candidate.eventKind && !it.simulated
+    }
+    registerAndConfirmWeChatPayment(confirmed, entry, acknowledgedDuplicateId, exactPending)
+}
+
+private suspend fun LedgerDatabase.registerAndConfirmWeChatPayment(
+    candidate: PaymentCandidate,
+    entry: LedgerEntry,
+    acknowledgedDuplicateId: String?,
+    exactPending: PaymentCandidate? = null,
+): LedgerEntry? {
+    if (ledgerDao().findById(candidate.fingerprint) != null) return null
+
+    // The transient pending row and its confirmation share one transaction.
+    val pending = exactPending ?: paymentInboxDao().offerScreenPaymentWithPending(candidate).pending ?: return null
+    return checkNotNull(
+        confirmPendingPayment(pending.fingerprint, entry.copy(id = candidate.fingerprint), acknowledgedDuplicateId),
+    )
+}
+
+private suspend fun LedgerDatabase.confirmPendingPayment(
+    fingerprint: String,
+    entry: LedgerEntry,
+    acknowledgedDuplicateId: String?,
+): LedgerEntry? {
+    if (!paymentInboxDao().resolvePending(fingerprint)) return null
     val saved = saveLedgerEntry(entry, previous = null, acknowledgedDuplicateId = acknowledgedDuplicateId)
     paymentInboxDao().linkConfirmedLedger(fingerprint, entry.id)
-    saved
+    return saved
 }
 
 private fun LedgerEntry.similarBillQuery() = SimilarBillQuery(

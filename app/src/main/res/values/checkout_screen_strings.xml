@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="checkout_screen_service_name">Yuukachan 应用内支付识别</string>
-    <string name="checkout_screen_service_description">在本机检查美团、抖音和支付宝前台页面的可访问文字，识别付款结果并打开记账确认；支付宝页面匹配花呗付款。微信仅检查转账详情页明确“你已收款，资金已存入零钱”的金额和收款时间，不采集聊天内容。付款、收款和账单确认都由你操作。</string>
+    <string name="checkout_screen_service_description">在本机检查美团、抖音的付款结果、支付宝的收付款结果，以及微信的转账结果和红包详情。识别结果进入待确认账单。微信识别不采集聊天内容。付款、收款和账单确认都由你操作。</string>
 </resources>
