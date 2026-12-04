@@ -108,6 +108,11 @@ class ReleaseTests(unittest.TestCase):
         target, tag, name = "example/public-release", "v1.1.0", "Yuukachan-1.1.0.apk"
         url = "https://github.com/example/public-release/releases/download/v1.1.0/Yuukachan-1.1.0.apk"
         self.assertEqual(url, browser_download_url({"browser_download_url": url}, target, tag, name))
+        draft_url = "https://github.com/example/public-release/releases/tag/untagged-123abc"
+        draft_asset = {"browser_download_url": url.replace(tag, "untagged-123abc")}
+        self.assertEqual(url, browser_download_url(draft_asset, target, tag, name, draft_url=draft_url))
+        with self.assertRaises(ValueError):
+            browser_download_url(draft_asset, target, tag, name, draft_url=draft_url.replace("123abc", "456def"))
         for invalid in ({}, {"browser_download_url": url.replace("v1.1.0", "v1.0.0")},
                         {"browser_download_url": url.replace("github.com", "other.example")}):
             with self.assertRaises(ValueError):
@@ -124,13 +129,14 @@ class ReleaseTests(unittest.TestCase):
             (out / "SHA256SUMS.txt").write_text(f'{info["sha256"]}  {apk.name}\n', encoding="ascii")
             (out / "release-notes.md").write_text(info["releaseNotes"], encoding="utf-8")
             url = f"https://github.com/{target}/releases/download/{tag}/{apk.name}"
+            draft_url = f"https://github.com/{target}/releases/tag/untagged-123abc"
             timeline = []
             draft = None
 
             def uploaded(file):
                 return {"name": file.name, "size": file.stat().st_size, "state": "uploaded",
                         "digest": "sha256:" + hashlib.sha256(file.read_bytes()).hexdigest(),
-                        "browser_download_url": url}
+                        "browser_download_url": url.replace(tag, "untagged-123abc")}
 
             def github(_env, *args):
                 nonlocal draft
@@ -143,7 +149,8 @@ class ReleaseTests(unittest.TestCase):
                     self.assertEqual(str(apk), args[-1])
                     self.assertFalse((out / "update.json").exists())
                     timeline.append("create draft with APK")
-                    draft = {"tag_name": tag, "id": 42, "draft": True, "assets": [uploaded(apk)]}
+                    draft = {"tag_name": tag, "id": 42, "draft": True, "html_url": draft_url,
+                             "assets": [uploaded(apk)]}
                     return ""
                 if args[:3] == ("release", "upload", tag):
                     self.assertEqual(url, json.loads((out / "update.json").read_text(encoding="utf-8"))["browser_download_url"])
@@ -153,7 +160,8 @@ class ReleaseTests(unittest.TestCase):
                 if args[:2] == ("api", f"repos/{target}/releases/42"):
                     self.assertEqual(3, len(draft["assets"]))
                     timeline.append("publish verified draft")
-                    return json.dumps({**draft, "draft": False})
+                    assets = [{**asset, "browser_download_url": url} for asset in draft["assets"]]
+                    return json.dumps({**draft, "draft": False, "assets": assets})
                 raise AssertionError(f"Unexpected mocked GitHub command {args}")
 
             with (

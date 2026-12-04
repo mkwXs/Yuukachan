@@ -118,11 +118,11 @@ def git(*args):
 
 def release_notes(tag):
     previous = [
-        label for label in git("tag", "--merged", "HEAD").splitlines()
+        label for label in git("tag", "--merged", tag).splitlines()
         if TAG.fullmatch(label) and version(label) < version(tag)
     ]
     base = max(previous, key=version) if previous else None
-    revision = f"{base}..HEAD" if base else "HEAD"
+    revision = f"{base}..{tag}" if base else tag
     changes = git("log", "-50", "--format=- %s (%h)", revision).strip()
     if not changes:
         return "此版本区间没有新的 Git 提交记录。\n"
@@ -170,11 +170,11 @@ def check_previous(previous, current):
         raise ValueError("The applicationId differs from the last automated stable release.")
 
 
-def check_remote_assets(remote, files):
+def check_remote_assets(remote, files, *, draft=True):
     assets = remote.get("assets", [])
     by_name = {asset["name"]: asset for asset in assets}
-    if not remote["draft"] or len(assets) != len(files) or set(by_name) != {file.name for file in files}:
-        raise ValueError("The draft release is missing its verified artifact set.")
+    if remote["draft"] != draft or len(assets) != len(files) or set(by_name) != {file.name for file in files}:
+        raise ValueError("The release is missing its verified artifact set.")
     for file in files:
         asset = by_name[file.name]
         digest = asset.get("digest")
@@ -196,15 +196,22 @@ def find_draft(env, endpoint, tag):
     return matches[0]
 
 
-def browser_download_url(asset, target, tag, file_name):
+def browser_download_url(asset, target, tag, file_name, *, draft_url=None):
     value = asset.get("browser_download_url")
     if not isinstance(value, str):
         raise ValueError("GitHub did not supply a browser download URL for the uploaded APK.")
     url = urlsplit(value)
-    if (url.scheme != "https" or url.netloc != "github.com" or url.query or url.fragment or
-            url.path != f"/{target}/releases/download/{tag}/{file_name}"):
+    if url.scheme != "https" or url.netloc != "github.com" or url.query or url.fragment:
         raise ValueError("GitHub returned a browser download URL for a different asset.")
-    return value
+    prefix = f"/{target}/releases/download/"
+    if url.path == f"{prefix}{tag}/{file_name}":
+        return value
+    # GitHub exposes an untagged identifier in draft links until publication.
+    draft = re.fullmatch(rf"https://github\.com/{re.escape(target)}/releases/tag/(untagged-[0-9a-f]+)",
+                         draft_url or "")
+    if draft and url.path == f"{prefix}{draft[1]}/{file_name}":
+        return url._replace(path=f"{prefix}{tag}/{file_name}").geturl()
+    raise ValueError("GitHub returned a browser download URL for a different asset.")
 
 
 def check_release_history(env, target, releases, info, args):
@@ -258,7 +265,11 @@ def publish(args):
         raise ValueError("The configured update repository must be public.")
     endpoint = f"repos/{target}/releases"
     releases = all_releases(env, endpoint)
-    if any(release["tag_name"] == args.tag for release in releases):
+    existing = [release for release in releases if release["tag_name"] == args.tag]
+    resume_id = getattr(args, "resume_draft_id", None)
+    if resume_id is not None and (len(existing) != 1 or existing[0]["id"] != resume_id or not existing[0]["draft"]):
+        raise ValueError("The requested draft ID does not match an unpublished version.")
+    if existing and resume_id is None:
         raise ValueError("This release already exists. Inspect any draft before retrying.")
 
     manifest = args.out / "update.json"
@@ -276,23 +287,31 @@ def publish(args):
 
     notes = args.out / "release-notes.md"
     target_args = ["--verify-tag"] if same else ["--target", repo["default_branch"]]
-    gh(env, "release", "create", args.tag, "--repo", target, "--draft",
-       "--title", f'Yuukachan {args.tag}', "--notes-file", str(notes), *target_args, str(apk))
+    if not existing:
+        gh(env, "release", "create", args.tag, "--repo", target, "--draft",
+           "--title", f'Yuukachan {args.tag}', "--notes-file", str(notes), *target_args, str(apk))
     draft = find_draft(env, endpoint, args.tag)
+    if resume_id is not None and draft["id"] != resume_id:
+        raise ValueError("Release draft changed before it could be resumed.")
     uploaded_apk = check_remote_assets(draft, [apk])[apk.name]
-    info["browser_download_url"] = browser_download_url(uploaded_apk, target, args.tag, apk.name)
+    info["browser_download_url"] = browser_download_url(uploaded_apk, target, args.tag, apk.name,
+                                                        draft_url=draft.get("html_url"))
     write_metadata(manifest, info)
     gh(env, "release", "upload", args.tag, str(manifest), str(sums), "--repo", target)
     final_draft = find_draft(env, endpoint, args.tag)
     if final_draft["id"] != draft["id"]:
         raise ValueError("Release draft changed before publication.")
     assets = check_remote_assets(final_draft, [apk, manifest, sums])
-    if browser_download_url(assets[apk.name], target, args.tag, apk.name) != info["browser_download_url"]:
+    if browser_download_url(assets[apk.name], target, args.tag, apk.name,
+                            draft_url=final_draft.get("html_url")) != info["browser_download_url"]:
         raise ValueError("APK download URL changed before publication.")
     published = json.loads(gh(env, "api", f'{endpoint}/{draft["id"]}', "--method", "PATCH",
                              "-F", "draft=false", "-f", "make_latest=true"))
     if published["draft"] or published["tag_name"] != args.tag:
         raise ValueError("GitHub did not confirm publication of the expected release.")
+    published_assets = check_remote_assets(published, [apk, manifest, sums], draft=False)
+    if browser_download_url(published_assets[apk.name], target, args.tag, apk.name) != info["browser_download_url"]:
+        raise ValueError("GitHub published a download URL that differs from update.json.")
     print(info["releaseUrl"])
 
 
@@ -313,6 +332,7 @@ def main():
         if name == "publish":
             command.add_argument("--aapt", type=Path, required=True)
             command.add_argument("--apksigner", type=Path, required=True)
+            command.add_argument("--resume-draft-id", type=int)
     args = parser.parse_args()
     try:
         version(args.tag)

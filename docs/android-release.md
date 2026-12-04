@@ -67,7 +67,7 @@ gh run list --repo mkwXs/Yuukachan --workflow android-release.yml --limit 1
 - `update.json`，包括版本名、版本号、包名、APK 名称、大小、SHA-256、证书指纹、更新日志、打包时间、Release 地址以及 GitHub 返回的 `browser_download_url`
 - `SHA256SUMS.txt`
 
-Release 描述来自上一个可达版本 Tag 到当前提交的 Git 提交标题，最多 50 条。独立公开发布仓库同样会公开这些标题，应在打 Tag 前检查。工作流先创建草稿并上传 APK，再从 GitHub 读取该附件的真实地址，回填元数据并上传另外两个资产。三个附件的上传状态、长度和 SHA-256 均匹配后，才将草稿发布为 latest。若上传阶段失败，草稿只对有权限的人可见。先审查该草稿，确认没有正式发布，再由维护者清理失败草稿后重跑。已经发布的 Release 不可由本工作流覆盖。
+Release 描述来自上一个可达版本 Tag 到当前版本 Tag 的 Git 提交标题，最多 50 条。独立公开发布仓库同样会公开这些标题，应在打 Tag 前检查。工作流先创建草稿并上传 APK。若 GitHub 返回含 `untagged-*` 临时标识的草稿附件地址，脚本核对该标识确实属于当前草稿，再用草稿记录中的版本 Tag 生成正式地址。三个附件的上传状态、长度和 SHA-256 均匹配后，才将草稿发布为 latest，并核对公开 API 返回的实际 APK 地址与元数据一致。若上传阶段失败，草稿只对有权限的人可见。对于只上传了 APK 的失败草稿，维护者可下载原附件，复核签名、版本和文件摘要并运行 `prepare`，随后向 `publish` 传入 `--resume-draft-id` 和该草稿的数字 ID。该命令核对草稿中的 APK 与本地已验证的 APK 完全一致，再上传缺失的两个附件。已经发布的 Release 不可由本工作流覆盖。
 
 ## 应用中的更新检测
 
