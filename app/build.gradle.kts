@@ -32,8 +32,9 @@ android {
         applicationId = "com.smartledger.prototype"
         minSdk = 26
         targetSdk = 35
-        versionCode = 37
-        versionName = "1.1.0"
+        versionCode = 38
+        versionName = "1.2.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val releaseRepository = providers.gradleProperty("yuukachanReleaseRepository").get()
         require(releaseRepository.matches(Regex("[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")))
         buildConfigField("String", "RELEASE_REPOSITORY", "\"$releaseRepository\"")
@@ -93,4 +94,5 @@ dependencies {
     ksp("androidx.room:room-compiler:2.7.2")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    androidTestImplementation("androidx.test:runner:1.6.2")
 }

@@ -35,14 +35,12 @@ internal suspend fun LedgerDatabase.recordRefund(
     if (remaining <= 0L) throw RefundWriteException("这笔账单已全额退款。")
     if (amountMinor > remaining) throw RefundWriteException("退款金额不能超过剩余可退金额。")
 
-    val creditedAccount = if (original.type == "EXPENSE" && original.tracksCredit) {
-        original.walletAccountId?.let { walletDao().findById(it) }
-            ?.takeIf { WalletKinds.find(it.kind)?.group?.usesCreditLimit == true }
-    } else {
-        null
+    val account = original.walletAccountId?.let { walletDao().findById(it) }
+    val creditedAccount = account?.takeIf {
+        original.type == "EXPENSE" && original.tracksCredit && WalletKinds.find(it.kind)?.group?.usesCreditLimit == true
     }
     adjustRefundCredit(creditedAccount, amountMinor)
-    ledger.insert(LedgerEntry(
+    val refund = LedgerEntry(
         id = refundId,
         amountMinor = amountMinor,
         category = "退款",
@@ -58,7 +56,10 @@ internal suspend fun LedgerDatabase.recordRefund(
         eventKind = "REFUND",
         tracksCredit = creditedAccount != null,
         refundOfEntryId = originalId,
-    ))
+        tracksWalletBalance = original.source != "SIMULATED" && account?.isFundsAccount() == true,
+    )
+    changeWalletBalance(account, refund.walletBalanceDelta())
+    ledger.insert(refund)
 }
 
 // Called in the transaction that removes a refund. tracksCredit records whether it restored credit.

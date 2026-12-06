@@ -1,6 +1,7 @@
 package com.smartledger.prototype
 
 import androidx.room.withTransaction
+import java.math.BigInteger
 
 internal sealed class LedgerWriteException(message: String) : IllegalStateException(message)
 
@@ -66,6 +67,10 @@ internal suspend fun LedgerDatabase.deleteLedgerEntry(id: String) = withTransact
             val account = previous.walletAccountId?.let { walletDao().findById(it) }
             changeAvailableCredit(account, expense)
         }
+    }
+    if (previous.tracksWalletBalance) {
+        val account = previous.walletAccountId?.let { walletDao().findById(it) }
+        changeWalletBalance(account, previous.walletBalanceDelta().negate())
     }
     check(ledgerDao().deleteById(id) == 1)
 }
@@ -205,6 +210,11 @@ private suspend fun LedgerDatabase.saveLedgerEntry(
         category = category?.name ?: entry.category,
         // Do not deduct migrated expenses from the starting credit the user enters.
         tracksCredit = previous?.tracksCredit ?: (entry.source != "SIMULATED"),
+        // Only new postings and explicit account assignments enter the balance. A
+        // same-account edit cannot tell us whether an old bill was reconciled by hand.
+        tracksWalletBalance = entry.source != "SIMULATED" &&
+            (entry.type == "INCOME" || entry.type == "EXPENSE") && account?.isFundsAccount() == true &&
+            (previous == null || previous.tracksWalletBalance || previous.walletAccountId != entry.walletAccountId),
         walletAccountName = account?.name ?: previousAccountName,
     )
 
@@ -220,12 +230,43 @@ private suspend fun LedgerDatabase.saveLedgerEntry(
         changeAvailableCredit(account, -currentExpense)
     }
 
+    val previousWalletDelta = previous?.walletBalanceDelta() ?: BigInteger.ZERO
+    val currentWalletDelta = saved.walletBalanceDelta()
+    if (previous?.walletAccountId == saved.walletAccountId) {
+        changeWalletBalance(account, currentWalletDelta - previousWalletDelta)
+    } else {
+        if (previousWalletDelta.signum() != 0) {
+            val previousAccount = previous?.walletAccountId?.let { walletDao().findById(it) }
+            changeWalletBalance(previousAccount, previousWalletDelta.negate())
+        }
+        changeWalletBalance(account, currentWalletDelta)
+    }
+
     if (previous == null) ledgerDao().insert(saved) else check(ledgerDao().update(saved) == 1)
     return saved
 }
 
 private fun LedgerEntry.creditExpense(): Long =
     if (tracksCredit && type == "EXPENSE" && walletAccountId != null) amountMinor else 0L
+
+internal fun WalletAccount.isFundsAccount(): Boolean = WalletKinds.find(kind)?.group == WalletGroup.FUNDS
+
+internal fun LedgerEntry.walletBalanceDelta(): BigInteger {
+    if (!tracksWalletBalance) return BigInteger.ZERO
+    return when (type) {
+        "INCOME" -> amountMinor.toBigInteger()
+        "EXPENSE" -> amountMinor.toBigInteger().negate()
+        else -> error("Unsupported wallet balance posting type: $type")
+    }
+}
+
+internal suspend fun LedgerDatabase.changeWalletBalance(account: WalletAccount?, delta: BigInteger) {
+    if (delta.signum() == 0 || account == null) return
+    check(account.isFundsAccount())
+    val updated = account.amountMinor.toBigInteger() + delta
+    if (updated.bitLength() > 63) throw ArithmeticException("Wallet balance exceeds integer range")
+    check(walletDao().setBalance(account.id, updated.toLong()) == 1)
+}
 
 internal suspend fun LedgerDatabase.changeAvailableCredit(account: WalletAccount?, delta: Long) {
     if (delta == 0L || account == null || WalletKinds.find(account.kind)?.group?.usesCreditLimit != true) return

@@ -63,7 +63,15 @@ internal class WalletViewModel(application: Application) : AndroidViewModel(appl
         val trimmed = name.trim()
         val walletKind = WalletKinds.find(kind)
         val usesCreditLimit = walletKind?.group?.usesCreditLimit == true
-        val amountMinor = if (usesCreditLimit) parseAvailableCredit(amount)?.takeIf { it >= 0L } else parseWalletAmount(amount)
+        val amountMinor = if (usesCreditLimit) {
+            parseAvailableCredit(amount)?.takeIf { it >= 0L }
+        } else {
+            // A posted balance can be negative or exceed the manual entry range.
+            // Keeping the current amount still permits changes to account metadata.
+            parseWalletAmount(amount) ?: parseAvailableCredit(amount)?.takeIf {
+                editing && walletKind?.group == WalletGroup.FUNDS && it == originalBalance
+            }
+        }
         val usedMinor = if (usesCreditLimit) parseAvailableCredit(usedCredit)?.takeIf { it >= 0L } else null
         operationError = when {
             trimmed.isEmpty() -> "请填写账户名称。"
@@ -88,6 +96,11 @@ internal class WalletViewModel(application: Application) : AndroidViewModel(appl
                     database.ledgerDao().hasWalletTransfer(id)
                 ) {
                     return@withTransaction "此账户有关联的转账账单，无法改为欠款账户。"
+                }
+                if (existingGroup == WalletGroup.FUNDS && walletKind?.group == WalletGroup.OTHER_DEBT &&
+                    database.ledgerDao().hasTrackedWalletBalance(id)
+                ) {
+                    return@withTransaction "此账户有关联的收支账单，无法改为欠款账户。"
                 }
 
                 val currentBalance = existing?.amountMinor

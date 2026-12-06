@@ -39,6 +39,7 @@ data class LedgerEntry(
     val transferToAccountId: String? = null,
     val transferToAccountName: String? = null,
     val refundOfEntryId: String? = null,
+    @ColumnInfo(defaultValue = "0") val tracksWalletBalance: Boolean = false,
 )
 
 @Dao
@@ -84,6 +85,9 @@ interface LedgerDao {
     )
     suspend fun hasWalletTransfer(accountId: String): Boolean
 
+    @Query("SELECT EXISTS (SELECT 1 FROM ledger_entries WHERE walletAccountId = :accountId AND tracksWalletBalance = 1)")
+    suspend fun hasTrackedWalletBalance(accountId: String): Boolean
+
     @Insert
     suspend fun insert(entry: LedgerEntry)
 
@@ -105,7 +109,7 @@ interface LedgerDao {
         CheckoutPaymentMatch::class,
         LedgerCategory::class,
     ],
-    version = 13,
+    version = 14,
     exportSchema = true,
 )
 abstract class LedgerDatabase : RoomDatabase() {
@@ -137,6 +141,7 @@ abstract class LedgerDatabase : RoomDatabase() {
                     MIGRATION_10_11,
                     MIGRATION_11_12,
                     MIGRATION_12_13,
+                    MIGRATION_13_14,
                 )
                     .addCallback(SEED_LEDGER_CATEGORIES)
                     .build().also { instance = it }
@@ -321,6 +326,13 @@ private val MIGRATION_12_13 = object : Migration(12, 13) {
                 arrayOf(category.id, category.type, category.name, category.icon, category.type),
             )
         }
+    }
+}
+
+internal val MIGRATION_13_14 = object : Migration(13, 14) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        // Existing balances were maintained manually. Keep them as entered.
+        db.execSQL("ALTER TABLE ledger_entries ADD COLUMN tracksWalletBalance INTEGER NOT NULL DEFAULT 0")
     }
 }
 
