@@ -58,17 +58,30 @@ private val originalLedgerCategories = listOf(
     LedgerCategory("income:other", "INCOME", "其他", "other", 3),
 )
 
-private val builtInLedgerCategories = originalLedgerCategories + defaultEntertainmentExpenseCategories
+private val builtInLedgerCategories = originalLedgerCategories + defaultEntertainmentExpenseCategories.map {
+    when (it.id) {
+        "expense:game" -> it.copy(icon = "games")
+        "expense:merchandise" -> it.copy(icon = "merch")
+        else -> it
+    }
+} + expandedLedgerCategories
 
 internal fun defaultLedgerCategories(): List<LedgerCategory> = builtInLedgerCategories
 
 internal fun initialLedgerCategories(): List<LedgerCategory> = originalLedgerCategories
 
-internal fun chooseLedgerCategory(categories: List<LedgerCategory>, type: String, merchant: String): LedgerCategory? {
+internal fun chooseLedgerCategory(
+    categories: List<LedgerCategory>,
+    type: String,
+    merchant: String,
+    eventKind: String = "PAYMENT",
+): LedgerCategory? {
     val suggestedName = if (type == "EXPENSE") suggestCategory(merchant) else "其他"
     val suggestedId = builtInLedgerCategories.firstOrNull { it.type == type && it.name == suggestedName }?.id
     val defaultId = builtInLedgerCategories.firstOrNull { it.type == type && it.icon == "other" }?.id
-    return categories.firstOrNull { it.id == suggestedId && it.type == type }
+    val packetId = if (type == "INCOME") "income:packet_in" else "expense:packet_out"
+    return categories.firstOrNull { eventKind == "RED_PACKET" && it.id == packetId && it.type == type }
+        ?: categories.firstOrNull { it.id == suggestedId && it.type == type }
         ?: categories.firstOrNull { it.id == defaultId && it.type == type }
         ?: categories.firstOrNull { it.type == type }
 }
@@ -119,7 +132,7 @@ internal suspend fun LedgerDatabase.saveCategory(id: String?, type: String, name
     }
 }
 
-private fun String.categoryNameKey(): String = Normalizer.normalize(this, Normalizer.Form.NFKC)
+internal fun String.categoryNameKey(): String = Normalizer.normalize(this, Normalizer.Form.NFKC)
     .lowercase(Locale.ROOT)
     .replace(categoryNameWhitespace, " ")
     .trim()

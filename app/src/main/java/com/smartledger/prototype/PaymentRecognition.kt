@@ -663,9 +663,28 @@ object PaymentRecognition {
 }
 
 internal fun suggestCategory(merchant: String): String {
+    val specific = specificCategoryKeywords.filterValues { words -> words.any(merchant::contains) }
+    if (specific.isNotEmpty()) return specific.keys.singleOrNull() ?: "其他"
     val matches = categoryKeywords.filterValues { words -> words.any(merchant::contains) }
     return matches.keys.singleOrNull() ?: "其他"
 }
+
+private val specificCategoryKeywords = mapOf(
+    "外卖" to listOf("美团外卖", "饿了么"),
+    "咖啡茶饮" to listOf("咖啡", "奶茶", "茶饮"),
+    "买菜生鲜" to listOf("买菜", "朴朴", "叮咚买菜"),
+    "打车网约" to listOf("滴滴出行", "出租车", "网约车"),
+    "火车高铁" to listOf("12306", "铁路客票", "高铁"),
+    "加油充电" to listOf("加油站", "充电桩", "充电站"),
+    "停车过路" to listOf("停车费", "停车场", "通行费"),
+    "水电燃气" to listOf("水费", "电费", "燃气费"),
+    "话费宽带" to listOf("话费充值", "宽带续费"),
+    "看病门诊" to listOf("挂号费", "门诊缴费"),
+    "买药保健" to listOf("药房", "药店"),
+    "电影演出" to listOf("电影院", "电影票", "演唱会门票"),
+    "酒店住宿" to listOf("酒店", "宾馆", "民宿"),
+    "快递邮寄" to listOf("顺丰速运", "邮政速递", "快递运费"),
+)
 
 private val categoryKeywords = mapOf(
     "餐饮" to listOf("咖啡", "奶茶", "茶饮", "餐厅", "餐饮", "火锅", "面馆", "烧烤", "食堂", "小吃", "外卖"),

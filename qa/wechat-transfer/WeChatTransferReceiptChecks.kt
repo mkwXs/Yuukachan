@@ -198,6 +198,24 @@ fun main() {
             candidate?.amountMinor == 1L && candidate.direction == "EXPENSE" &&
                 scoped(null, merged).none { "示例甲" in it }
         },
+        "named transfer fields accept integer amounts and grouped currency without using balance" to {
+            val outgoing = listOf("支付成功", "付款金额", "¥", "1,234.50", "待示例甲确认收款", "完成")
+            val incoming = base.flatMap {
+                if (it == "¥89.20") listOf("收款金额", "21") else listOf(it)
+            }
+            complete(outgoing)?.amountMinor == 123450L && complete(incoming)?.amountMinor == 2100L &&
+                complete(incoming.flatMap { if (it == "21") listOf("21", "收款金额: 22.00") else listOf(it) }) == null
+        },
+        "a balance without a transfer amount never prefills the receipt" to {
+            val labels = listOf("你已收款，资金已存入零钱", "余额", "153.21")
+            weChatVisibleReminderAmount(scoped(WeChatPaymentPage.TRANSFER, labels), WeChatReminderKind.TRANSFER) == null
+        },
+        "red packet receipt reads named yuan amounts while retaining the correct direction" to {
+            val received = packetReceived.filterNot { it == "0.10" || it == "元" } + "实领金额：人民币0.70元"
+            val sent = listOf("红包详情", "红包金额", "8", "等待对方领取", "未领取的红包，将于24小时后发起退款")
+            complete(received)?.let { it.amountMinor == 70L && it.direction == "INCOME" } == true &&
+                complete(sent)?.let { it.amountMinor == 800L && it.direction == "EXPENSE" } == true
+        },
         "split outgoing transfer combines amount and currency without assuming exact sibling order" to {
             val split = listOf("完成按钮", "支付成功图标", "¥", "0.01", "待", "示例甲", "确认收款")
             complete(split)?.amountMinor == 1L

@@ -32,8 +32,8 @@ android {
         applicationId = "com.smartledger.prototype"
         minSdk = 26
         targetSdk = 35
-        versionCode = 38
-        versionName = "1.2.0"
+        versionCode = 39
+        versionName = "1.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val releaseRepository = providers.gradleProperty("yuukachanReleaseRepository").get()
         require(releaseRepository.matches(Regex("[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")))

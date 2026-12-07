@@ -451,6 +451,7 @@ object PaymentOverlay {
             if (pageEditor && candidate.direction.isEmpty()) checkoutDetails.copy(fundingHint = "") else checkoutDetails,
         )
         var amountEdited = false
+        var fillingAmount = false
         var direction = candidate.direction.takeIf { it == "EXPENSE" || it == "INCOME" }
         var categoryCatalog: List<LedgerCategory>? = null
         var categoryLoadFailed = false
@@ -459,6 +460,19 @@ object PaymentOverlay {
         val categorySelections = mutableMapOf<String, String>()
         val categoryButtons = mutableMapOf<String, Button>()
         val categoryStatus = label(context, "", 12f, muted)
+        val categorySearchButton = button(context, "搜索分类")
+        val categorySearch = EditText(context).apply {
+            visibility = View.GONE
+            hint = "输入分类名称"
+            textSize = 14f
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setSingleLine(true)
+            filters = arrayOf(InputFilter.LengthFilter(CATEGORY_NAME_MAX_LENGTH))
+            filterTouchesWhenObscured = true
+            setTextColor(ink)
+            setHintTextColor(muted)
+        }
         val categoryRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         val categoryViewport = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
@@ -472,6 +486,7 @@ object PaymentOverlay {
             })
             addView(categoryStatus, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(categoryViewport, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(categorySearchButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         }
         val directionOptions = if (direct == null) {
             listOf("EXPENSE" to button(context, "支出"), "INCOME" to button(context, "收入"))
@@ -481,7 +496,7 @@ object PaymentOverlay {
 
         fun selectedCategory(forDirection: String, catalog: List<LedgerCategory>): LedgerCategory? =
             catalog.firstOrNull { it.type == forDirection && it.id == categorySelections[forDirection] }
-                ?: chooseLedgerCategory(catalog, forDirection, candidate.merchant)
+                ?: chooseLedgerCategory(catalog, forDirection, candidate.merchant, candidate.eventKind)
 
         fun renderDirectionAndCategories() {
             directionOptions.forEach { (value, option) -> styleChoice(option, value == direction) }
@@ -489,19 +504,23 @@ object PaymentOverlay {
             categoryButtons.clear()
             val activeDirection = direction
             val catalog = categoryCatalog
-            val availableCategories = catalog?.filter { it.type == activeDirection }.orEmpty()
+            val query = categorySearch.text.toString().categoryNameKey()
+            val availableCategories = catalog?.filter {
+                it.type == activeDirection && it.name.categoryNameKey().contains(query)
+            }.orEmpty()
+            categorySearchButton.visibility = if (activeDirection != null && catalog != null) View.VISIBLE else View.GONE
             categoryStatus.text = when {
                 activeDirection == null -> "请先选择收支"
                 categoryLoadFailed -> "无法读取，请在应用内处理"
                 catalog == null -> "正在加载…"
-                availableCategories.isEmpty() -> "请在应用内添加"
+                availableCategories.isEmpty() -> if (query.isEmpty()) "请在应用内添加" else "没有匹配分类"
                 else -> ""
             }
             categoryStatus.visibility = if (availableCategories.isEmpty()) View.VISIBLE else View.GONE
             categoryViewport.visibility = if (availableCategories.isEmpty()) View.GONE else View.VISIBLE
             if (activeDirection == null || catalog == null) return
             val selectedId = selectedCategory(activeDirection, catalog)?.id
-            availableCategories.forEach { item ->
+            availableCategories.sortedBy { it.id != selectedId }.forEach { item ->
                 val option = button(context, item.name, selected = item.id == selectedId).apply {
                     textSize = 12f
                     setSingleLine(true)
@@ -579,6 +598,11 @@ object PaymentOverlay {
             val field = editingField ?: return
             stopFieldInput(fingerprint, field)
             if (field === amount) amount.visibility = View.GONE
+            if (field === categorySearch) {
+                categorySearch.visibility = View.GONE
+                categorySearch.setText("")
+                categorySearchButton.text = "搜索分类"
+            }
             editingField = null
             if (note.visibility == View.VISIBLE) noteButton.text = "编辑备注"
             updateAmountDisplay()
@@ -601,7 +625,7 @@ object PaymentOverlay {
 
         updateAmountDisplay()
         amount.doAfterTextChanged {
-            if (editingField === amount) amountEdited = true
+            if (editingField === amount && !fillingAmount) amountEdited = true
             updateAmountDisplay()
         }
         amountButton.setOnClickListener {
@@ -617,6 +641,26 @@ object PaymentOverlay {
         }
         noteButton.setOnClickListener {
             if (editingField === note) closeEditor() else openEditor(note)
+        }
+        categorySearchButton.setOnClickListener {
+            if (editingField === categorySearch) {
+                closeEditor()
+            } else {
+                categorySearch.visibility = View.VISIBLE
+                openEditor(categorySearch)
+                if (editingField === categorySearch) categorySearchButton.text = "完成"
+                else categorySearch.visibility = View.GONE
+            }
+        }
+        categorySearch.doAfterTextChanged {
+            renderDirectionAndCategories()
+            categoryViewport.scrollTo(0, 0)
+        }
+        categorySearch.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId != EditorInfo.IME_ACTION_DONE) false else {
+                closeEditor()
+                true
+            }
         }
         directionOptions.forEach { (value, option) ->
             option.setOnClickListener {
@@ -730,6 +774,7 @@ object PaymentOverlay {
                 addView(noteButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.3f))
             }, context.fullRow(5))
             addView(categoriesView, context.fullRow(4))
+            addView(categorySearch, context.fullRow(2))
             addView(note, context.fullRow(2))
             addView(error, context.fullRow(3))
         }
@@ -769,7 +814,7 @@ object PaymentOverlay {
 
         fun setFormSaving(saving: Boolean) {
             formSaving = saving
-            val controls = listOf(confirm, cancel, open, noteButton, note, amountButton, amount) +
+            val controls = listOf(confirm, cancel, open, noteButton, note, amountButton, amount, categorySearchButton, categorySearch) +
                 categoryButtons.values + directionOptions.map { it.second }
             controls.forEach { it.isEnabled = !saving }
             walletPicker.allowSelection(!saving)
@@ -941,7 +986,7 @@ object PaymentOverlay {
                     val database = LedgerDatabase.get(app)
                     when {
                         verifiedReceipt != null -> database.saveConfirmedWeChatTransfer(verifiedReceipt, entry, acknowledged)
-                        pageEditor -> database.saveConfirmedWeChatPage(candidate, entry, acknowledged)
+                        pageEditor -> database.saveConfirmedWeChatPage(detailsForSave, entry, acknowledged)
                         else -> database.confirmPayment(fingerprint, entry, acknowledged)
                     }
                 } catch (cancelled: CancellationException) {
@@ -978,13 +1023,19 @@ object PaymentOverlay {
             view = panel,
             walletPicker = walletPicker,
             enrich = update@{ revision ->
-                if (!inboxBacked || !confirm.isEnabled) return@update
+                if ((!inboxBacked && !pageEditor) || !confirm.isEnabled) return@update
                 val previous = checkoutDetails
                 val merged = previous.withCheckoutDetails(revision)
                 if (merged === previous) return@update
                 checkoutDetails = merged
-                if (merged.amountMinor != previous.amountMinor && !amountEdited && editingField !== amount) {
-                    amount.setText(formatAmountMinor(merged.amountMinor))
+                if (merged.amountMinor != previous.amountMinor && !amountEdited) {
+                    fillingAmount = true
+                    try {
+                        amount.setText(formatAmountMinor(merged.amountMinor))
+                        if (editingField === amount) amount.setSelection(amount.length())
+                    } finally {
+                        fillingAmount = false
+                    }
                     checkDuplicate()
                 }
                 if (merged.fundingHint != previous.fundingHint) walletPicker.updateFunding(merged)

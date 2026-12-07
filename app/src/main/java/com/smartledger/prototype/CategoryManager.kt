@@ -69,6 +69,7 @@ internal fun CategoryManager(
     onSave: suspend (String?, String, String, String) -> Unit,
 ) {
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
+    var query by rememberSaveable(direction) { mutableStateOf("") }
     val ready = catalog as? CategoryCatalog.Ready
     if (onBack != null) BackHandler(enabled = editing == null, onBack = onBack)
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
@@ -97,6 +98,15 @@ internal fun CategoryManager(
                 onClick = { onDirection("INCOME") },
             )
         }
+        if (ready != null) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it.take(CATEGORY_NAME_MAX_LENGTH) },
+                label = { Text("搜索分类") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         Box(Modifier.weight(1f)) {
             when (catalog) {
                 CategoryCatalog.Loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -109,7 +119,9 @@ internal fun CategoryManager(
                     contentPadding = PaddingValues(vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    items(catalog.categories.filter { it.type == direction }, key = { it.id }) { category ->
+                    val results = catalog.categories.filter { it.type == direction && it.name.categoryNameKey().contains(query.categoryNameKey()) }
+                    if (results.isEmpty()) item { Text("没有匹配的分类", Modifier.padding(vertical = 16.dp)) }
+                    items(results, key = { it.id }) { category ->
                         val glyphColor = when (category.icon) {
                             "food", "health", "heart" -> Color(0xFF1C86BD)
                             "transit", "business", "transfer" -> Color(0xFF128DA0)

@@ -1204,7 +1204,9 @@ private fun LedgerEditor(
     val originalCategory = sameDirectionEntry?.let { categoryForEntry(ledgerCategories, it) }
     val legacyName = sameDirectionEntry?.category?.takeIf { originalCategory == null && categoryId == null }
     val selectedCategory = activeCategories.firstOrNull { it.id == categoryId } ?: originalCategory
-        ?: if (legacyName == null) chooseLedgerCategory(ledgerCategories, type, startingMerchant) else null
+        ?: if (legacyName == null) {
+            chooseLedgerCategory(ledgerCategories, type, startingMerchant, candidate?.eventKind ?: "PAYMENT")
+        } else null
     val selectableDirection = manual || candidate != null
     val directionValid = type == "EXPENSE" || type == "INCOME"
     val amountMinor = parseAmountMinor(amount)
@@ -1633,18 +1635,36 @@ private fun BillCategoryRow(
     onManage: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    val results = categories.filter { it.name.categoryNameKey().contains(query.categoryNameKey()) }
     Column {
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("分类", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            Text("分类", modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            TextButton(onClick = {
+                searching = !searching
+                if (!searching) query = ""
+            }, enabled = enabled) { Text(if (searching) "收起搜索" else "搜索") }
             TextButton(
                 onClick = onManage,
                 enabled = enabled,
                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
             ) { Text("编辑分类", style = MaterialTheme.typography.labelMedium) }
+        }
+        if (searching) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it.take(CATEGORY_NAME_MAX_LENGTH) },
+                label = { Text("搜索分类") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                enabled = enabled,
+            )
+            if (results.isEmpty()) Text("没有匹配的分类", style = MaterialTheme.typography.bodySmall)
         }
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
@@ -1653,9 +1673,11 @@ private fun BillCategoryRow(
             if (legacyName != null) {
                 BillCategoryTile(legacyName, "other", true, enabled = false, onSelect = {})
             }
-            categories.forEach { category ->
+            results.forEach { category ->
                 BillCategoryTile(category.name, category.icon, category.id == selectedId, enabled) {
                     onSelect(category.id)
+                    query = ""
+                    searching = false
                 }
             }
         }

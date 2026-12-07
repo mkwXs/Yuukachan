@@ -109,7 +109,7 @@ interface LedgerDao {
         CheckoutPaymentMatch::class,
         LedgerCategory::class,
     ],
-    version = 14,
+    version = 15,
     exportSchema = true,
 )
 abstract class LedgerDatabase : RoomDatabase() {
@@ -142,6 +142,7 @@ abstract class LedgerDatabase : RoomDatabase() {
                     MIGRATION_11_12,
                     MIGRATION_12_13,
                     MIGRATION_13_14,
+                    MIGRATION_14_15,
                 )
                     .addCallback(SEED_LEDGER_CATEGORIES)
                     .build().also { instance = it }
@@ -333,6 +334,29 @@ internal val MIGRATION_13_14 = object : Migration(13, 14) {
     override fun migrate(db: SupportSQLiteDatabase) {
         // Existing balances were maintained manually. Keep them as entered.
         db.execSQL("ALTER TABLE ledger_entries ADD COLUMN tracksWalletBalance INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+internal val MIGRATION_14_15 = object : Migration(14, 15) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        val nameKeys = mutableSetOf<Pair<String, String>>()
+        db.query("SELECT type, name FROM ledger_categories").use { cursor ->
+            while (cursor.moveToNext()) {
+                nameKeys += cursor.getString(0) to cursor.getString(1).categoryNameKey()
+            }
+        }
+        expandedLedgerCategories.forEach { category ->
+            if (nameKeys.add(category.type to category.name.categoryNameKey())) {
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO ledger_categories (id, type, name, icon, sortOrder)
+                    SELECT ?, ?, ?, ?, COALESCE(MAX(sortOrder), -1) + 1
+                    FROM ledger_categories WHERE type = ?
+                    """.trimIndent(),
+                    arrayOf(category.id, category.type, category.name, category.icon, category.type),
+                )
+            }
+        }
     }
 }
 

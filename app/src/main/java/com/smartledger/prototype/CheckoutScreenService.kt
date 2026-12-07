@@ -56,6 +56,7 @@ class CheckoutScreenService : AccessibilityService() {
         var presented = false
         var packetWrite: Job? = null
         var displayFingerprint: String? = null
+        var pageEditorCandidate: PaymentCandidate? = null
     }
     private data class RecentWeChatPacket(
         val windowId: Int,
@@ -407,10 +408,12 @@ class CheckoutScreenService : AccessibilityService() {
             return null
         }
         val receiptKey = direct?.key ?: current.occurrenceKey
-        val observed = recognizeWeChatPaymentPage(
-            packageName, labels, now, receiptKey,
-            requireCompleteReceipt = scope.page == null,
-        )
+        fun recognize(key: String) = recognizeWeChatPaymentPage(
+            packageName, labels, now, key, requireCompleteReceipt = scope.page == null,
+        ) ?: frame.eventLabels?.let { supplement ->
+            recognizeWeChatPaymentPage(packageName, labels + supplement, now, key, requireCompleteReceipt = true)
+        }
+        val observed = recognize(receiptKey)
         if (observed?.isWeChatTransferReceipt() == true) {
             leaveWeChatReminderPage()
             return showCompletedDirectTransfer(windowId, receiptKey, observed, weChatTransferPageIdentity(labels, now))
@@ -427,16 +430,14 @@ class CheckoutScreenService : AccessibilityService() {
                 identity ?: transferTime?.let { "transfer:$it|$amount" } ?: visit.key, direction = "INCOME",
             )
         }
-        val candidate = if (observed != null && receiptKey != current.occurrenceKey) recognizeWeChatPaymentPage(
-            packageName, labels, now, current.occurrenceKey, requireCompleteReceipt = scope.page == null,
-        ) else observed
+        val candidate = if (observed != null && receiptKey != current.occurrenceKey) recognize(current.occurrenceKey) else observed
         if (candidate == null) {
             val page = reminderPage(frame)
             if (page != null && page != WeChatReminderPage.PENDING_TRANSFER && page != WeChatReminderPage.CREDITED_TRANSFER) {
                 val visit = enterWeChatReminderPage(windowId, page)
-                if (visit.presented) return null
                 val matchedLabels = if (reminderPage(labels, scope.page) == page) labels else frame.eventLabels.orEmpty()
                 val amount = weChatVisibleReminderAmount(matchedLabels, page.kind)
+                    ?: frame.eventLabels?.let { weChatVisibleReminderAmount(labels + it, page.kind) }
                 val timestamp = weChatFieldTransferTimeMillis(matchedLabels, now)
                 clearDirectTransfer()
                 return showWeChatPageEditor(
@@ -586,7 +587,10 @@ class CheckoutScreenService : AccessibilityService() {
         reference: String = visit.key,
         direction: String = "",
     ): String? {
-        if (visit.presented) return null
+        if (visit.presented) {
+            fillWeChatPageAmount(visit, amount)
+            return null
+        }
         val candidate = PaymentCandidate(
             amountMinor = amount,
             merchant = "",
@@ -601,13 +605,18 @@ class CheckoutScreenService : AccessibilityService() {
             return "微信：已识别交易页面，记账弹窗暂未显示"
         }
         visit.displayFingerprint = candidate.fingerprint
+        visit.pageEditorCandidate = candidate
         visit.presented = true
         Diagnostics.checkoutStatus = "微信：已提交记账弹窗"
         return null
     }
 
     private fun showWeChatPacketOnEntry(visit: WeChatPageVisit, candidate: PaymentCandidate) {
-        if (visit.presented || visit.packetWrite?.isActive == true) return
+        if (visit.presented) {
+            fillWeChatPageAmount(visit, candidate.amountMinor)
+            return
+        }
+        if (visit.packetWrite?.isActive == true) return
         val now = System.currentTimeMillis()
         val noStableId = candidate.fingerprint.startsWith("checkout:")
         visit.packetWrite = scope.launch {
@@ -639,6 +648,14 @@ class CheckoutScreenService : AccessibilityService() {
                 if (wechatPageVisit === visit) Diagnostics.checkoutStatus = "微信：暂时无法读取红包账单"
             }
         }
+    }
+
+    private fun fillWeChatPageAmount(visit: WeChatPageVisit, amount: Long) {
+        val editor = visit.pageEditorCandidate ?: return
+        if (editor.amountMinor != 0L || amount <= 0L) return
+        val filled = editor.copy(amountMinor = amount)
+        visit.pageEditorCandidate = filled
+        PaymentOverlay.enrichCheckout(filled)
     }
 
     private fun deliverWeChatPacket(visit: WeChatPageVisit, candidate: PaymentCandidate, canShow: () -> Boolean) {

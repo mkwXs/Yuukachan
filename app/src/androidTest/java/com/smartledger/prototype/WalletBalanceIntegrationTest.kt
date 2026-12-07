@@ -309,6 +309,7 @@ class WalletBalanceIntegrationTest {
                 val setup = schema.getJSONArray("setupQueries")
                 for (i in 0 until setup.length()) old.execSQL(setup.getString(i))
                 old.execSQL("INSERT INTO wallet_accounts (id, name, kind, amountMinor) VALUES ('funds', 'Original', 'BANK', 8123)")
+                old.execSQL("INSERT INTO ledger_categories (id, type, name, icon, sortOrder) VALUES ('custom-coffee', 'EXPENSE', '咖啡茶饮', 'heart', 40)")
                 old.execSQL(
                     "INSERT INTO ledger_entries (id, amountMinor, category, merchant, note, paidAtMillis, source, currency, " +
                         "type, walletAccountId, walletAccountName, tracksCredit) VALUES " +
@@ -317,7 +318,7 @@ class WalletBalanceIntegrationTest {
                 old.version = 13
             }
             fun open() = Room.databaseBuilder(context, LedgerDatabase::class.java, name)
-                .addMigrations(MIGRATION_13_14).build()
+                .addMigrations(MIGRATION_13_14, MIGRATION_14_15).build()
             open().useDatabase { db ->
                 val old = checkNotNull(db.ledgerDao().findById("legacy"))
                 assertEquals(8_123L, db.balance())
@@ -325,6 +326,10 @@ class WalletBalanceIntegrationTest {
                 assertTrue(old.tracksCredit)
                 assertEquals("old note", old.note)
                 assertEquals("funds", old.walletAccountId)
+                assertEquals("heart", db.categoryDao().findById("custom-coffee")?.icon)
+                assertNull(db.categoryDao().findById("expense:coffee"))
+                assertEquals("收到红包", db.categoryDao().findById("income:packet_in")?.name)
+                assertTrue(defaultLedgerCategories().all { CategoryIcon.fromId(it.icon).id == it.icon })
                 db.editLedgerEntry(old.copy(amountMinor = 550))
                 assertEquals(8_123L, db.balance())
                 db.recordRefund(old.id, "new-refund", 50, "", paidAt)

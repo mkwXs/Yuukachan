@@ -13,6 +13,7 @@ private const val WECHAT_RECEIPT_NUMBER = "(?:0|[1-9][0-9]{0,7})(?:\\.[0-9]{1,2}
 private val wechatReceiptMoney = Regex("(?:¥[ ]*($WECHAT_RECEIPT_NUMBER)(?:[ ]*元)?|($WECHAT_RECEIPT_NUMBER)[ ]*元)")
 private val wechatSpokenCurrencyAmount = Regex("人民币 *($WECHAT_RECEIPT_NUMBER)(?: *元)?")
 private val wechatReceiptNumber = Regex(WECHAT_RECEIPT_NUMBER)
+private val wechatGroupedDigits = Regex("(?<![0-9.,])[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2}(?![0-9,])")
 private val wechatReceiptStamp = Regex("(20[0-9]{2}年[0-9]{1,2}月[0-9]{1,2}日) *([0-9]{2}:[0-9]{2}:[0-9]{2})")
 private val wechatReceiptDate = Regex("20[0-9]{2}年[0-9]{1,2}月[0-9]{1,2}日")
 private val wechatReceiptClock = Regex("[0-9]{2}:[0-9]{2}:[0-9]{2}")
@@ -28,7 +29,7 @@ private const val WECHAT_FIELD_CLOCK = "$WECHAT_PACKET_CLOCK(?::[0-5][0-9])?"
 private const val WECHAT_PACKET_TOTAL_FIELD = "[1-9][0-9]{0,4} *个红包[ ,、]*共"
 private val wechatMergedBoundary = Regex(
     "[ ,、]+(?=(?:[✓✔√☑✅○●◯]+ *)?(?:你已收款|资金已存入零钱|支付成功|付款成功|待你收款|待[^,]{0,64}确认收款|完成|返回|关闭|更多|" +
-        "转账时间|收款时间|转账单号|支付单号|交易单号|交易号|零钱余额|账单详情|" +
+        "转账时间|收款时间|转账金额|付款金额|收款金额|到账金额|领取金额|实领金额|转账单号|支付单号|交易单号|交易号|零钱余额|账单详情|" +
         "收款(?:按钮|[ ,、]|$)|1 *天内未确认|" +
         "已存入零钱|回复表情到聊天|红包金额|等待对方领取|待对方领取|未领取的红包|$WECHAT_PACKET_TOTAL_FIELD|" +
         "(?:(?:该|此)?红包|转账)?(?:已退款|已退回|退款成功|已发起退款|退款中|已过期|已失效|发送失败|支付失败)|" +
@@ -74,8 +75,9 @@ private val wechatPacketFutureRefund = Regex("未领取的红包[ ,、]*将于 *
 private val wechatClaimedPacketTotal = Regex("1 *个红包 *共 *(?:($WECHAT_RECEIPT_NUMBER) *元)?")
 private val wechatClaimedPacketClock = Regex(WECHAT_PACKET_CLOCK)
 private val wechatFieldPacketTotal = Regex("$WECHAT_PACKET_TOTAL_FIELD *(?:($WECHAT_RECEIPT_NUMBER) *元)?")
-private val wechatFieldAmountNames = listOf("转账金额", "交易金额", "收款金额", "红包金额", "金额")
-private val wechatPacketFieldNames = listOf("红包金额", "微信红包", "红包详情", "红包", "金额")
+private val wechatFieldAmountNames = listOf("转账金额", "交易金额", "付款金额", "收款金额", "到账金额", "红包金额", "已领金额", "领取金额", "实领金额", "金额")
+private val wechatPacketFieldNames = listOf("红包金额", "已领金额", "领取金额", "实领金额", "微信红包", "红包详情", "红包", "金额")
+private val wechatBalancePrefixes = listOf("零钱余额", "账户余额", "余额")
 private val wechatFieldClock = Regex(WECHAT_FIELD_CLOCK)
 private val wechatFieldStamp = Regex("(20[0-9]{2}年[0-9]{1,2}月[0-9]{1,2}日) *$WECHAT_FIELD_CLOCK")
 private val wechatFieldDateFormatter = DateTimeFormatter.ofPattern("uuuu年M月d日", Locale.ROOT)
@@ -159,6 +161,7 @@ private fun scopeWeChatLabel(page: WeChatPaymentPage, value: String, previous: S
             wechatTransferMoneyShape.matches(value) -> WECHAT_MALFORMED_TRANSFER_AMOUNT
             value in wechatTransferPaid || value in wechatTransferRecipientParts ||
                 wechatTransferActualFailure.matches(value) -> value
+            isWeChatBalanceLabel(value) -> "零钱余额"
             wechatReceiptRejectedStatus.containsMatchIn(value) -> "转账失败"
             wechatFieldStamp.matches(value) || wechatFieldClock.matches(value) ||
                 wechatFieldAmountNames.any { it != "红包金额" && isWeChatNamedAmount(value, it) } -> value
@@ -320,8 +323,16 @@ private fun hasWeChatFieldTransferTime(labels: List<String>): Boolean {
 }
 
 private fun readWeChatFieldAmount(labels: List<String>, packet: Boolean): Long? {
-    val explicitName = if (packet) wechatPacketFieldNames else wechatFieldAmountNames.filterNot { it == "红包金额" }
-    val named = labels.flatMapIndexed { index, label ->
+    val paymentFields = labels.takeWhile { !isWeChatBalanceLabel(it) }
+    val amounts = namedWeChatAmounts(labels, packet).ifEmpty { paymentPageAmounts(paymentFields, allowBareDecimal = true) }
+    return amounts.singleOrNull()?.takeIf { it > 0L }
+}
+
+private fun isWeChatBalanceLabel(label: String): Boolean = wechatBalancePrefixes.any(label::startsWith)
+
+private fun namedWeChatAmounts(labels: List<String>, packet: Boolean): List<Long> {
+    val explicitName = if (packet) wechatPacketFieldNames else wechatFieldAmountNames.filterNot { it in wechatPacketFieldNames && it != "金额" }
+    return labels.flatMapIndexed { index, label ->
         val packetTotal = if (packet) wechatFieldPacketTotal.matchEntire(label) else null
         val sent = if (packet) wechatPacketSent.matchEntire(label) else null
         val field = explicitName.firstOrNull {
@@ -335,14 +346,14 @@ private fun readWeChatFieldAmount(labels: List<String>, packet: Boolean): Long? 
             packetTotal != null -> paymentPageAmounts(labels.drop(index + 1).take(2))
             field != null -> {
                 val value = normalizeWeChatReceiptLabel(label.removePrefix(field).trimStart(':', ' ')).orEmpty()
-                val values = if (value.isEmpty()) labels.drop(index + 1).take(2) else listOf(value) + labels.drop(index + 1).take(1)
-                paymentPageAmounts(values, allowBareDecimal = true)
+                val first = value.ifEmpty { labels.getOrNull(index + 1).orEmpty() }
+                val second = labels.getOrNull(index + if (value.isEmpty()) 2 else 1).orEmpty()
+                if (wechatReceiptNumber.matches(first)) listOf(moneyNumberToMinor(first))
+                else paymentPageAmounts(listOf(first, second.takeIf { first == "¥" }.orEmpty()))
             }
             else -> emptyList()
         }
     }.distinct()
-    val amounts = named.ifEmpty { paymentPageAmounts(labels, allowBareDecimal = true) }
-    return amounts.singleOrNull()?.takeIf { it > 0L }
 }
 
 /** Describes a visible WeChat income phase without supplying money, times or a bill. */
@@ -400,7 +411,8 @@ internal fun recognizeWeChatPendingTransfer(
         isConflictingPendingTransferLabel(it) || it == WECHAT_MALFORMED_TRANSFER_AMOUNT ||
             (wechatTransferMoneyShape.matches(it) && !wechatReceiptMoney.matches(it))
     }) return null
-    val amount = paymentPageAmounts(clean).singleOrNull()?.takeIf { it > 0L } ?: return null
+    val amount = (paymentPageAmounts(clean.takeWhile { !isWeChatBalanceLabel(it) }) + namedWeChatAmounts(clean, packet = false))
+        .distinct().singleOrNull()?.takeIf { it > 0L } ?: return null
     val transfer = receiptTimestamp(clean, "转账时间")
     if (transfer == null && clean.any { isReceiptField(it, "转账时间") }) return null
     val key = if (transfer == null) {
@@ -529,13 +541,14 @@ private fun outgoingWeChatTransfer(labels: List<String>, requireCompleteReceipt:
     val first = header.firstOrNull() ?: return null
     if (first !in wechatTransferPaid && first != "完成" && first != "¥" && first != "待" &&
         !wechatTransferAwaitingRecipient.matches(first) && !wechatReceiptMoney.matches(first) &&
-        !wechatReceiptNumber.matches(first)
+        !wechatReceiptNumber.matches(first) && wechatFieldAmountNames.none { isWeChatNamedAmount(first, it) }
     ) return null
     if (header.none(wechatTransferPaid::contains) || "完成" !in header) return null
     val hasRecipient = header.any(wechatTransferAwaitingRecipient::matches) ||
         header.zipWithNext().any { (left, right) -> left == "待" && right == "确认收款" }
     if (!hasRecipient) return null
-    val amount = paymentPageAmounts(header, allowBareDecimal = !requireCompleteReceipt).singleOrNull() ?: return null
+    val amount = (paymentPageAmounts(header.takeWhile { !isWeChatBalanceLabel(it) }, allowBareDecimal = !requireCompleteReceipt) +
+        namedWeChatAmounts(header, packet = false)).distinct().singleOrNull()?.takeIf { it > 0L } ?: return null
     return WeChatPaymentResult(amount, "EXPENSE", "TRANSFER")
 }
 
@@ -551,7 +564,9 @@ private fun weChatRedPacket(labels: List<String>, requireCompleteReceipt: Boolea
     }
     if (credits.isNotEmpty() && sent.isEmpty()) {
         if (requireCompleteReceipt && "回复表情到聊天" !in details) return null
-        val amount = paymentPageAmounts(details.take(12), allowBareDecimal = !requireCompleteReceipt).singleOrNull() ?: return null
+        val header = details.take(12)
+        val amount = (paymentPageAmounts(header, allowBareDecimal = !requireCompleteReceipt) +
+            namedWeChatAmounts(header, packet = true)).distinct().singleOrNull()?.takeIf { it > 0L } ?: return null
         return WeChatPaymentResult(amount, "INCOME", "RED_PACKET")
     }
     if (sent.isEmpty() || credits.isNotEmpty()) return null
@@ -561,16 +576,14 @@ private fun weChatRedPacket(labels: List<String>, requireCompleteReceipt: Boolea
         if (inline != null) {
             listOf(moneyNumberToMinor(inline.groupValues[1]))
         } else if (value.startsWith("红包金额")) {
-            val field = value.removePrefix("红包金额").trimStart(':', ' ')
-            val section = listOf(field).filter(String::isNotEmpty) + details.drop(index + 1).take(3)
-            paymentPageAmounts(section)
+            namedWeChatAmounts(listOf(value) + details.drop(index + 1).take(2), packet = true)
         } else emptyList()
     }.distinct()
     val amount = amounts.singleOrNull()?.takeIf { it > 0L } ?: return null
     return WeChatPaymentResult(amount, "EXPENSE", "RED_PACKET")
 }
 
-private val wechatBareDecimal = Regex("(?:0|[1-9][0-9]{0,7})\\.[0-9]{2}")
+private val wechatBareDecimal = Regex("(?:0|[1-9][0-9]{0,7})\\.[0-9]{1,2}")
 
 private fun paymentPageAmounts(labels: List<String>, allowBareDecimal: Boolean = false): List<Long> {
     val withUnits = labels.mapIndexed { index, value ->
@@ -659,9 +672,9 @@ private fun receivedWeChatTransfer(
         "账单详情" in clean.drop(maxOf(transfer.endIndex, receipt.endIndex) + 1)
     val allowBareDecimal = !missingReceiptIdentity && (!requireCompleteReceipt || hasReceiptControls)
     val amounts = (paymentPageAmounts(header, allowBareDecimal = allowBareDecimal) +
-        receiptAmounts(declaredAmounts, includeInline = true)).distinct()
+        receiptAmounts(declaredAmounts, includeInline = true) + namedWeChatAmounts(header, packet = false)).distinct()
     val amount = amounts.singleOrNull()?.takeIf { it > 0L } ?: return null
-    if (missingReceiptIdentity && paymentPageAmounts(clean) != listOf(amount)) return null
+    if (missingReceiptIdentity && (paymentPageAmounts(clean) + namedWeChatAmounts(clean, packet = false)).distinct() != listOf(amount)) return null
     // Conflicting amounts inside the actual receipt are unsafe. The promotional tail is excluded.
     val coreEnd = maxOf(receipt?.endIndex ?: -1, transfer?.endIndex ?: -1).takeIf { it >= 0 }?.plus(1) ?: headerEnd
     val coreAmounts = receiptAmounts(clean.subList(statusEnd, coreEnd), includeInline = true).distinct()
@@ -786,7 +799,8 @@ private fun isWeChatReceiptStatus(label: String): Boolean =
 
 private fun isWeChatReceiptHeaderLabel(label: String): Boolean =
     label in wechatPaymentPageHeadings || label == "¥" || label == "元" ||
-        wechatReceiptMoney.matches(label) || wechatReceiptNumber.matches(label) || wechatReceiptAmountField.matches(label)
+        wechatReceiptMoney.matches(label) || wechatReceiptNumber.matches(label) || wechatReceiptAmountField.matches(label) ||
+        wechatFieldAmountNames.any { isWeChatNamedAmount(label, it) }
 
 private fun normalizeWeChatReceiptLabels(labels: List<String>): List<String>? = buildList {
     for (label in labels) {
@@ -803,7 +817,7 @@ private fun expandWeChatLabel(label: String): List<String>? {
     val normalized = Normalizer.normalize(label, Normalizer.Form.NFKC).replace(wechatInvisibleFormatting, "")
     return buildList {
         for (line in wechatLineBoundary.split(normalized)) {
-            val clean = wechatReceiptWhitespace.replace(line.trim(), " ")
+            val clean = wechatGroupedDigits.replace(wechatReceiptWhitespace.replace(line.trim(), " ")) { it.value.replace(",", "") }
             if (clean.isEmpty()) continue
             if (wechatVisiblePendingStatus.matches(clean)) {
                 add(WECHAT_PENDING_TRANSFER_STATUS)

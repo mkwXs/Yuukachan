@@ -444,6 +444,17 @@ fun main() {
             check(!editor.canShow())
         }
     }
+    scenario("A late red packet amount fills the existing editor without another prompt") {
+        ServiceFixture().use {
+            it.show(packetNoAmount, PACKET_DETAIL)
+            val editor = PaymentOverlay.pageEditors.single()
+            check(editor.candidate.amountMinor == 0L)
+            it.show(packetNoAmount + "领取金额：0.35元", PACKET_DETAIL)
+            check(PaymentOverlay.pageEditors.single() === editor)
+            check(editor.candidate.amountMinor == 35L && editor.candidate.direction == "INCOME")
+            check(it.candidates.isEmpty())
+        }
+    }
     scenario("A proven waiting transfer with unreadable amount opens a locked blank preview") {
         ServiceFixture(alerts = true).use {
             val transferNoAmount = pendingTransfer - "¥0.01"

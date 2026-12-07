@@ -32,14 +32,14 @@ Gradle Release 从 `ANDROID_KEYSTORE_PATH`、`ANDROID_STORE_PASSWORD`、`ANDROID
 
 ## 从提交代码到 APK 发布
 
-每个正式版本在 `app/build.gradle.kts` 设置新的 `versionName`，并增加 `versionCode`。当前工作树使用 `1.2.0` 和 `38`。版本 Tag 只接受 `vMAJOR.MINOR.PATCH`，必须与 APK 实际版本一致。先审查并提交工作树中的改动，再执行以下发布流程。
+每个正式版本在 `app/build.gradle.kts` 设置新的 `versionName`，并增加 `versionCode`。当前工作树使用 `1.2.1` 和 `39`。版本 Tag 只接受 `vMAJOR.MINOR.PATCH`，必须与 APK 实际版本一致。先审查并提交工作树中的改动，再执行以下发布流程。
 
 ```powershell
 Set-Location -LiteralPath 'D:\bill'
 git -c safe.directory=D:/bill status --short
 git -c safe.directory=D:/bill add --all
 git -c safe.directory=D:/bill diff --cached --stat
-git -c safe.directory=D:/bill commit -m "Release Yuukachan 1.2.0"
+git -c safe.directory=D:/bill commit -m "Release Yuukachan 1.2.1"
 if ($LASTEXITCODE -ne 0) { throw 'Git 提交失败，请先检查错误输出。' }
 git -c safe.directory=D:/bill push origin main
 if ($LASTEXITCODE -ne 0) { throw 'main 推送失败，请先检查错误输出。' }
@@ -50,9 +50,9 @@ gh run list --repo mkwXs/Yuukachan --workflow android-ci.yml --branch main --lim
 
 ```powershell
 Set-Location -LiteralPath 'D:\bill'
-git -c safe.directory=D:/bill tag -a v1.2.0 -m "Yuukachan 1.2.0"
+git -c safe.directory=D:/bill tag -a v1.2.1 -m "Yuukachan 1.2.1"
 if ($LASTEXITCODE -ne 0) { throw '版本 Tag 创建失败，请先检查错误输出。' }
-git -c safe.directory=D:/bill push origin refs/tags/v1.2.0
+git -c safe.directory=D:/bill push origin refs/tags/v1.2.1
 if ($LASTEXITCODE -ne 0) { throw '版本 Tag 推送失败，请先检查错误输出。' }
 gh run list --repo mkwXs/Yuukachan --workflow android-release.yml --limit 1
 ```
@@ -68,6 +68,10 @@ gh run list --repo mkwXs/Yuukachan --workflow android-release.yml --limit 1
 - `SHA256SUMS.txt`
 
 Release 描述来自上一个可达版本 Tag 到当前版本 Tag 的 Git 提交标题，最多 50 条。独立公开发布仓库同样会公开这些标题，应在打 Tag 前检查。工作流先创建草稿并上传 APK。若 GitHub 返回含 `untagged-*` 临时标识的草稿附件地址，脚本核对该标识确实属于当前草稿，再用草稿记录中的版本 Tag 生成正式地址。三个附件的上传状态、长度和 SHA-256 均匹配后，才将草稿发布为 latest，并核对公开 API 返回的实际 APK 地址与元数据一致。若上传阶段失败，草稿只对有权限的人可见。对于只上传了 APK 的失败草稿，维护者可下载原附件，复核签名、版本和文件摘要并运行 `prepare`，随后向 `publish` 传入 `--resume-draft-id` 和该草稿的数字 ID。该命令核对草稿中的 APK 与本地已验证的 APK 完全一致，再上传缺失的两个附件。已经发布的 Release 不可由本工作流覆盖。
+
+## 在工作目录留存正式 APK
+
+每次发布时，将同一版本的正式签名包留存为 `D:\bill\releases\Yuukachan-<version>.apk`。正式 Release 可下载后，取 GitHub 上的 APK 和 `update.json`，比对版本、APK 文件名、大小和 SHA-256，再将 APK 放入 `releases`。已有同名文件时先核对摘要。发布交付同时给出 GitHub Release 链接和已核验的本地 APK 路径。
 
 ## 应用中的更新检测
 

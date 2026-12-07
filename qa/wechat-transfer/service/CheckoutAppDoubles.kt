@@ -68,7 +68,7 @@ internal object PaymentOverlay {
     )
     val transferForms = mutableListOf<TransferForm>()
     val transferUnlocks = mutableListOf<Pair<String, PaymentCandidate>>()
-    data class PageEditor(val candidate: PaymentCandidate, val canShow: () -> Boolean)
+    data class PageEditor(var candidate: PaymentCandidate, val canShow: () -> Boolean)
     val pageEditors = mutableListOf<PageEditor>()
     var activePageEditor: PageEditor? = null
         private set
@@ -137,7 +137,10 @@ internal object PaymentOverlay {
         pageEditors.add(editor)
         return true
     }
-    fun enrichCheckout(candidate: PaymentCandidate) = Unit
+    fun enrichCheckout(candidate: PaymentCandidate) {
+        val editor = activePageEditor ?: return
+        if (editor.candidate.fingerprint == candidate.fingerprint) editor.candidate = candidate
+    }
 }
 
 internal object PaymentAlertNotification {
