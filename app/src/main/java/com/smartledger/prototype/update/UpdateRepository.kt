@@ -1,7 +1,6 @@
 package com.smartledger.prototype.update
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -9,8 +8,6 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.io.InputStream
-import java.net.HttpURLConnection
 import java.net.URI
 import java.time.Instant
 import java.time.format.DateTimeParseException
@@ -150,22 +147,26 @@ private fun parseGitHubUrl(value: String): URI? = try {
     null
 }
 
-private fun URI.isAllowedUpdateUrl(): Boolean = scheme == "https" && port in setOf(-1, 443) &&
+internal fun URI.isAllowedUpdateUrl(): Boolean = scheme == "https" && port in setOf(-1, 443) &&
     rawUserInfo == null && rawFragment == null && host in setOf(
         "api.github.com", "github.com", "release-assets.githubusercontent.com",
         "objects.githubusercontent.com", "github-releases.githubusercontent.com",
     )
+
+private val updateMetadataHttp = UpdateHttp()
 
 private suspend fun readJson(
     url: URI,
     limit: Int,
     problem: UpdateProblem,
     acceptJson: Boolean = false,
-): JSONObject = withGitHubResponse(url, problem, acceptJson) { _, stream ->
+): JSONObject = updateMetadataHttp.get(url, problem, acceptJson = acceptJson) { response, context ->
+    if (response.code != 200) throw UpdateException(problem)
+    val stream = response.body?.byteStream() ?: throw UpdateException(problem)
     val bytes = ByteArrayOutputStream()
     val buffer = ByteArray(8 * 1024)
     while (true) {
-        currentCoroutineContext().ensureActive()
+        context.ensureActive()
         val count = stream.read(buffer)
         if (count == -1) break
         if (bytes.size() + count > limit) invalidRelease()
@@ -176,42 +177,4 @@ private suspend fun readJson(
     } catch (_: JSONException) {
         invalidRelease()
     }
-}
-
-internal suspend fun <T> withGitHubResponse(
-    url: URI,
-    problem: UpdateProblem,
-    acceptJson: Boolean = false,
-    consume: suspend (HttpURLConnection, InputStream) -> T,
-): T {
-    var target = url
-    repeat(6) {
-        currentCoroutineContext().ensureActive()
-        if (!target.isAllowedUpdateUrl()) throw UpdateException(problem)
-        val connection = target.toURL().openConnection() as HttpURLConnection
-        try {
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 10_000
-            connection.readTimeout = 15_000
-            connection.setRequestProperty("User-Agent", "Yuukachan-Android")
-            connection.setRequestProperty("Accept-Encoding", "identity")
-            if (acceptJson && target.host == "api.github.com") {
-                connection.setRequestProperty("Accept", "application/vnd.github+json")
-            }
-            when (connection.responseCode) {
-                200 -> return connection.inputStream.use { consume(connection, it) }
-                301, 302, 303, 307, 308 -> {
-                    val next = connection.getHeaderField("Location") ?: throw UpdateException(problem)
-                    target = try { target.resolve(next) } catch (_: IllegalArgumentException) {
-                        throw UpdateException(problem)
-                    }
-                }
-                404, 410 -> throw UpdateException(if (problem == UpdateProblem.DOWNLOAD) UpdateProblem.APK_MISSING else problem)
-                else -> throw UpdateException(problem)
-            }
-        } finally {
-            connection.disconnect()
-        }
-    }
-    throw UpdateException(problem)
 }

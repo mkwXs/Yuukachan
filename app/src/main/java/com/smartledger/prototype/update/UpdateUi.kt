@@ -47,6 +47,8 @@ import com.smartledger.prototype.YuukaMascot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
@@ -62,11 +64,12 @@ private val updateDateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 internal class UpdateController(context: Context, private val scope: CoroutineScope) {
     private val application = context.applicationContext
     private val repository = UpdateRepository(BuildConfig.RELEASE_REPOSITORY)
-    private val downloader = UpdateDownload(application)
+    private val downloader = UpdateDownload(File(application.cacheDir, "updates"))
     val installer = UpdateInstaller(application)
     private var checkJob: Job? = null
     private var downloadJob: Job? = null
     private var openWhenFound = false
+    private var hasInterruptedDownload = false
 
     var available by mutableStateOf<UpdateInfo?>(null)
         private set
@@ -78,6 +81,8 @@ internal class UpdateController(context: Context, private val scope: CoroutineSc
         private set
     var downloading by mutableStateOf(false)
         private set
+    var cancelling by mutableStateOf(false)
+        private set
     var readyFile by mutableStateOf<File?>(null)
         private set
     var automaticInstall by mutableStateOf(false)
@@ -87,8 +92,8 @@ internal class UpdateController(context: Context, private val scope: CoroutineSc
     val progress = MutableStateFlow(0L)
 
     fun check(manual: Boolean) {
-        if (manual && (downloading || readyFile != null)) {
-            dialogOpen = true
+        if (downloading || readyFile != null || manual && available != null && hasInterruptedDownload) {
+            if (manual) dialogOpen = true
             return
         }
         if (manual) {
@@ -106,6 +111,7 @@ internal class UpdateController(context: Context, private val scope: CoroutineSc
                     status = "已是最新版本 · v${BuildConfig.VERSION_NAME}"
                 }
                 is UpdateCheck.Available -> {
+                    if (available?.sha256 != result.info.sha256) hasInterruptedDownload = false
                     available = result.info
                     status = "发现新版本 v${result.info.versionName}"
                     error = null
@@ -139,6 +145,7 @@ internal class UpdateController(context: Context, private val scope: CoroutineSc
         error = null
         installPermissionNeeded = false
         downloading = true
+        cancelling = false
         progress.value = 0
         downloadJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var file: File? = null
@@ -146,24 +153,32 @@ internal class UpdateController(context: Context, private val scope: CoroutineSc
                 file = downloader.download(info) { progress.value = it }
                 installer.verify(file, info)
                 readyFile = file
+                hasInterruptedDownload = false
                 automaticInstall = true
             } catch (failure: UpdateException) {
+                currentCoroutineContext().ensureActive()
                 file?.delete()
+                hasInterruptedDownload = true
                 error = failure.problem.message
             } catch (_: IOException) {
+                currentCoroutineContext().ensureActive()
                 file?.delete()
-                error = UpdateProblem.DOWNLOAD.message
+                hasInterruptedDownload = true
+                error = UpdateProblem.NETWORK.message
             } catch (_: SecurityException) {
                 file?.delete()
                 error = UpdateProblem.PACKAGE.message
             } finally {
+                cancelling = false
                 downloading = false
             }
         }
     }
 
     fun cancelDownload() {
-        if (!downloading) return
+        if (!downloading || cancelling) return
+        cancelling = true
+        hasInterruptedDownload = true
         downloadJob?.cancel()
         error = "已取消下载，可以重新下载。"
     }
@@ -268,7 +283,11 @@ internal fun UpdatePrompt(controller: UpdateController, allowDialog: Boolean) {
                 if (controller.downloading) {
                     val fraction = (progress.toDouble() / info.apkSizeBytes).coerceIn(0.0, 1.0)
                     LinearProgressIndicator(progress = { fraction.toFloat() }, modifier = Modifier.fillMaxWidth())
-                    Text(if (progress == info.apkSizeBytes) "正在验证 APK…" else "正在下载 ${(fraction * 100).toInt()}%")
+                    Text(when {
+                        controller.cancelling -> "正在取消下载…"
+                        progress == info.apkSizeBytes -> "正在验证 APK…"
+                        else -> "正在下载 ${(fraction * 100).toInt()}%"
+                    })
                 }
                 if (controller.installPermissionNeeded) {
                     Text("Android 需要你授权 Yuukachan 安装此 APK。授权后，系统仍会询问是否安装。")
@@ -278,7 +297,7 @@ internal fun UpdatePrompt(controller: UpdateController, allowDialog: Boolean) {
         },
         confirmButton = {
             when {
-                controller.downloading -> TextButton(onClick = controller::cancelDownload) { Text("取消下载") }
+                controller.downloading -> TextButton(onClick = controller::cancelDownload, enabled = !controller.cancelling) { Text("取消下载") }
                 controller.installPermissionNeeded -> Button(onClick = {
                     try {
                         settings.launch(controller.installer.permissionSettings())

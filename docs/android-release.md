@@ -32,14 +32,14 @@ Gradle Release 从 `ANDROID_KEYSTORE_PATH`、`ANDROID_STORE_PASSWORD`、`ANDROID
 
 ## 从提交代码到 APK 发布
 
-每个正式版本在 `app/build.gradle.kts` 设置新的 `versionName`，并增加 `versionCode`。当前工作树使用 `1.2.2` 和 `40`。版本 Tag 只接受 `vMAJOR.MINOR.PATCH`，必须与 APK 实际版本一致。先审查并提交工作树中的改动，再执行以下发布流程。
+每个正式版本在 `app/build.gradle.kts` 设置新的 `versionName`，并增加 `versionCode`。当前工作树使用 `1.2.3` 和 `41`。版本 Tag 只接受 `vMAJOR.MINOR.PATCH`，必须与 APK 实际版本一致。先审查并提交工作树中的改动，再执行以下发布流程。
 
 ```powershell
 Set-Location -LiteralPath 'D:\bill'
 git -c safe.directory=D:/bill status --short
 git -c safe.directory=D:/bill add --all
 git -c safe.directory=D:/bill diff --cached --stat
-git -c safe.directory=D:/bill commit -m "Release Yuukachan 1.2.2"
+git -c safe.directory=D:/bill commit -m "Release Yuukachan 1.2.3"
 if ($LASTEXITCODE -ne 0) { throw 'Git 提交失败，请先检查错误输出。' }
 git -c safe.directory=D:/bill push origin main
 if ($LASTEXITCODE -ne 0) { throw 'main 推送失败，请先检查错误输出。' }
@@ -50,9 +50,9 @@ gh run list --repo mkwXs/Yuukachan --workflow android-ci.yml --branch main --lim
 
 ```powershell
 Set-Location -LiteralPath 'D:\bill'
-git -c safe.directory=D:/bill tag -a v1.2.2 -m "Yuukachan 1.2.2"
+git -c safe.directory=D:/bill tag -a v1.2.3 -m "Yuukachan 1.2.3"
 if ($LASTEXITCODE -ne 0) { throw '版本 Tag 创建失败，请先检查错误输出。' }
-git -c safe.directory=D:/bill push origin refs/tags/v1.2.2
+git -c safe.directory=D:/bill push origin refs/tags/v1.2.3
 if ($LASTEXITCODE -ne 0) { throw '版本 Tag 推送失败，请先检查错误输出。' }
 gh run list --repo mkwXs/Yuukachan --workflow android-release.yml --limit 1
 ```
@@ -77,7 +77,7 @@ Release 描述来自上一个可达版本 Tag 到当前版本 Tag 的 Git 提交
 
 启动进入主界面后，应用在后台每天自动查询一次公开仓库的正式 Release。自动结果会等当前记账或编辑结束后再展示。「我的 → 检查更新」可随时手动查询。版本以 `versionCode` 比较。网络、API 或元数据故障在检查入口显示具体状态，应用其他页面照常使用。当前公开的历史 Release 尚无自动更新所需的元数据，首个具备完整资产的正式版本发布后，才能验证真实更新链路。
 
-选择「立即更新」后通过 GitHub 提供的资产 URL 下载，显示进度，支持取消和重试。APK 在应用私有缓存中保存，进系统安装程序前校验长度、SHA-256、包名、版本及签名。未授权安装时先解释用途并打开系统设置。最终由用户在系统安装程序里确认。应用更新模块只写下载缓存和独立的更新检测日期，没有调用账本或钱包的数据写入。
+选择「立即更新」后通过 GitHub 提供的资产 URL 下载。单连接持续偏慢且服务端支持字节范围时，较大的 APK 会切换到最多六条连接分段下载。并行下载遇到持续网络故障时，可回退到单连接并继续使用已保存的连续数据。取消时断开下载连接并保留本地已下载的字节，重试时按服务端能力续传。APK 在应用私有缓存中保存，进系统安装程序前校验长度、SHA-256、包名、版本及签名。未授权安装时先解释用途并打开系统设置。最终由用户在系统安装程序里确认。应用更新模块只写下载缓存和独立的更新检测日期，没有调用账本或钱包的数据写入。
 
 [GitHub 正式版 API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) · [Android FileProvider](https://developer.android.com/reference/androidx/core/content/FileProvider)
 
