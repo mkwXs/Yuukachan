@@ -11,6 +11,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -1213,13 +1215,14 @@ private fun LedgerEditor(
     val walletAccounts = (walletState as? WalletState.Ready)?.accounts.orEmpty()
     var walletOverridden by rememberSaveable { mutableStateOf(false) }
     var walletOverrideId by rememberSaveable { mutableStateOf<String?>(null) }
-    val defaultWalletId = candidate?.let { defaultWalletAccountId(it, walletAccounts) }
+    val walletCandidate = candidate?.takeIf { it.direction == type }
+    val defaultWalletId = walletCandidate?.let { defaultWalletAccountId(it, walletAccounts) }
     val selectedWalletId = if (walletOverridden) walletOverrideId else draft.original?.walletAccountId ?: defaultWalletId
     val selectedWallet = walletAccounts.firstOrNull { it.id == selectedWalletId }
     val snapshotName = draft.original?.takeIf { it.walletAccountId == selectedWalletId }?.walletAccountName
     val selectedWalletName = selectedWallet?.name ?: snapshotName
     val walletMissing = selectedWalletId != null && selectedWalletName == null
-    val waitingForWallet = candidate?.fundingHint?.isNotBlank() == true &&
+    val waitingForWallet = walletCandidate?.walletSuggestionHint() != null &&
         walletState == WalletState.Loading && !walletOverridden
     if (duplicateWarning != null) {
         AlertDialog(
@@ -1355,7 +1358,11 @@ private fun LedgerEditor(
                             selectedId = selectedWalletId,
                             selectedName = selectedWalletName,
                             inferred = !walletOverridden && defaultWalletId != null && selectedWalletId == defaultWalletId,
-                            hint = candidate?.fundingHint?.let(::walletFundingCaption),
+                            hint = walletCandidate?.let { payment ->
+                                payment.walletSuggestionHint()?.let(::walletFundingCaption)?.let {
+                                    if (payment.fundingHint.isEmpty()) "$it · 按支付渠道推荐" else it
+                                }
+                            },
                             state = walletState,
                             enabled = !saving,
                             onSelect = {
@@ -1625,6 +1632,7 @@ internal fun CompactBillField(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BillCategoryRow(
     categories: List<LedgerCategory>,
@@ -1637,14 +1645,23 @@ private fun BillCategoryRow(
     val colors = MaterialTheme.colorScheme
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    val results = categories.filter { it.name.categoryNameKey().contains(query.categoryNameKey()) }
+    var expandedGroupId by rememberSaveable(categories.firstOrNull()?.type) { mutableStateOf<String?>(null) }
+    val groups = groupLedgerCategories(categories, query)
+    val expanded = groups.firstOrNull { it.group.id == expandedGroupId }
+    val selected = categories.firstOrNull { it.id == selectedId }
     Column {
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("分类", modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            Column(Modifier.weight(1f)) {
+                Text("分类", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                (selected?.name ?: legacyName)?.let { name ->
+                    Text(name, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                }
+            }
             TextButton(onClick = {
                 searching = !searching
                 if (!searching) query = ""
@@ -1664,20 +1681,40 @@ private fun BillCategoryRow(
                 singleLine = true,
                 enabled = enabled,
             )
-            if (results.isEmpty()) Text("没有匹配的分类", style = MaterialTheme.typography.bodySmall)
+            if (groups.isEmpty()) Text("没有匹配的分类", style = MaterialTheme.typography.bodySmall)
         }
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            if (legacyName != null) {
-                BillCategoryTile(legacyName, "other", true, enabled = false, onSelect = {})
+        if (query.isBlank()) {
+            FlowRow(
+                Modifier.fillMaxWidth().selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                groups.forEach { section ->
+                    val group = section.group
+                    BillCategoryTile(group.name, group.icon, group.id == expandedGroupId, enabled) {
+                        expandedGroupId = if (expandedGroupId == group.id) null else group.id
+                    }
+                }
             }
-            results.forEach { category ->
-                BillCategoryTile(category.name, category.icon, category.id == selectedId, enabled) {
-                    onSelect(category.id)
-                    query = ""
-                    searching = false
+        }
+        val shownGroups = if (query.isNotBlank()) groups else listOfNotNull(expanded)
+        shownGroups.forEach { section ->
+            key(section.group.id) {
+                Text(section.group.name, Modifier.padding(top = 6.dp, bottom = 3.dp),
+                    style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                FlowRow(
+                    Modifier.fillMaxWidth().selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    section.categories.forEach { category ->
+                        BillCategoryTile(category.name, category.icon, category.id == selectedId, enabled) {
+                            onSelect(category.id)
+                            expandedGroupId = null
+                            query = ""
+                            searching = false
+                        }
+                    }
                 }
             }
         }

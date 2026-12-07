@@ -65,6 +65,7 @@ object PaymentOverlay {
     private const val QUEUE_MILLIS = 120_000L
     private const val QUEUE_LIMIT = 5
     private const val OPEN_TRANSITION_MILLIS = 550L
+    private const val ACCOUNT_PREFILL_MILLIS = 350L
     private val handler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val graphite = LedgerVisual.graphite
@@ -341,6 +342,7 @@ object PaymentOverlay {
             return false
         }
         val card = content.view
+        if (content.walletPicker.waitingForSuggestedAccount) card.visibility = View.INVISIBLE
         val widthDp = (windowContext.resources.configuration.screenWidthDp - 12).coerceIn(180, 460)
         val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -401,15 +403,24 @@ object PaymentOverlay {
             Diagnostics.overlayStatus = "已提交悬浮窗"
             handler.postDelayed(timeout, duration)
             content.onShown()
+            if (card.visibility == View.INVISIBLE) {
+                handler.postDelayed({ if (active === prompt) card.visibility = View.VISIBLE }, ACCOUNT_PREFILL_MILLIS)
+            }
             prompt.walletJob = scope.launch {
                 try {
                     LedgerDatabase.get(app).walletDao().observeAccounts().collect { accounts ->
-                        if (active === prompt) content.walletPicker.updateAccounts(accounts)
+                        if (active === prompt) {
+                            content.walletPicker.updateAccounts(accounts)
+                            card.visibility = View.VISIBLE
+                        }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    if (active === prompt) content.walletPicker.accountLoadFailed()
+                    if (active === prompt) {
+                        content.walletPicker.accountLoadFailed()
+                        card.visibility = View.VISIBLE
+                    }
                 }
             }
             return true
@@ -458,8 +469,14 @@ object PaymentOverlay {
         var categoryJob: Job? = null
         var formSaving = false
         val categorySelections = mutableMapOf<String, String>()
-        val categoryButtons = mutableMapOf<String, Button>()
+        val expandedCategoryGroups = mutableMapOf<String, String>()
+        val categoryButtons = mutableListOf<Button>()
         val categoryStatus = label(context, "", 12f, muted)
+        val categoryTitle = label(context, "分类", 12f, muted, bold = true).apply {
+            setSingleLine(true)
+            maxWidth = context.dp(92)
+            ellipsize = TextUtils.TruncateAt.END
+        }
         val categorySearchButton = button(context, "搜索分类")
         val categorySearch = EditText(context).apply {
             visibility = View.GONE
@@ -481,7 +498,7 @@ object PaymentOverlay {
         val categoriesView = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(label(context, "分类", 12f, muted, bold = true), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            addView(categoryTitle, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
                 marginEnd = context.dp(7)
             })
             addView(categoryStatus, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -505,23 +522,23 @@ object PaymentOverlay {
             val activeDirection = direction
             val catalog = categoryCatalog
             val query = categorySearch.text.toString().categoryNameKey()
-            val availableCategories = catalog?.filter {
-                it.type == activeDirection && it.name.categoryNameKey().contains(query)
-            }.orEmpty()
+            val groups = groupLedgerCategories(catalog.orEmpty().filter { it.type == activeDirection }, query)
+            val selected = if (activeDirection == null || catalog == null) null else selectedCategory(activeDirection, catalog)
+            categoryTitle.text = selected?.name ?: "分类"
+            categoryTitle.contentDescription = selected?.let { "已选分类，${it.name}" } ?: "分类"
             categorySearchButton.visibility = if (activeDirection != null && catalog != null) View.VISIBLE else View.GONE
             categoryStatus.text = when {
                 activeDirection == null -> "请先选择收支"
                 categoryLoadFailed -> "无法读取，请在应用内处理"
                 catalog == null -> "正在加载…"
-                availableCategories.isEmpty() -> if (query.isEmpty()) "请在应用内添加" else "没有匹配分类"
+                groups.isEmpty() -> if (query.isEmpty()) "请在应用内添加" else "没有匹配分类"
                 else -> ""
             }
-            categoryStatus.visibility = if (availableCategories.isEmpty()) View.VISIBLE else View.GONE
-            categoryViewport.visibility = if (availableCategories.isEmpty()) View.GONE else View.VISIBLE
+            categoryStatus.visibility = if (groups.isEmpty()) View.VISIBLE else View.GONE
+            categoryViewport.visibility = if (groups.isEmpty()) View.GONE else View.VISIBLE
             if (activeDirection == null || catalog == null) return
-            val selectedId = selectedCategory(activeDirection, catalog)?.id
-            availableCategories.sortedBy { it.id != selectedId }.forEach { item ->
-                val option = button(context, item.name, selected = item.id == selectedId).apply {
+            fun addCategoryOption(title: String, iconId: String, checked: Boolean, onClick: () -> Unit) {
+                val option = button(context, title, selected = checked).apply {
                     textSize = 12f
                     setSingleLine(true)
                     includeFontPadding = false
@@ -529,20 +546,45 @@ object PaymentOverlay {
                     ellipsize = TextUtils.TruncateAt.END
                     compoundDrawablePadding = context.dp(3)
                     setPadding(context.dp(5), 0, context.dp(5), 0)
-                    categoryIconDrawable(context, item.icon, ink)?.let { icon ->
+                    categoryIconDrawable(context, iconId, ink)?.let { icon ->
                         icon.setBounds(0, 0, context.dp(15), context.dp(15))
                         setCompoundDrawablesRelative(icon, null, null, null)
                     }
                     isEnabled = !formSaving
-                    setOnClickListener {
-                        categorySelections[activeDirection] = item.id
-                        categoryButtons.forEach { (id, control) -> styleChoice(control, id == item.id) }
-                    }
+                    setOnClickListener { onClick() }
                 }
-                categoryButtons[item.id] = option
+                categoryButtons.add(option)
                 categoryRow.addView(option, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
                     marginEnd = context.dp(4)
                 })
+            }
+            fun addMember(item: LedgerCategory) {
+                addCategoryOption(item.name, item.icon, item.id == selected?.id) {
+                    categorySelections[activeDirection] = item.id
+                    expandedCategoryGroups.remove(activeDirection)
+                    renderDirectionAndCategories()
+                    categoryViewport.scrollTo(0, 0)
+                }
+            }
+            val activeGroup = groups.firstOrNull { it.group.id == expandedCategoryGroups[activeDirection] }
+            when {
+                query.isNotEmpty() -> groups.forEach { section -> section.categories.forEach(::addMember) }
+                activeGroup != null -> {
+                    addCategoryOption("‹ 大类", activeGroup.group.icon, false) {
+                        expandedCategoryGroups.remove(activeDirection)
+                        renderDirectionAndCategories()
+                        categoryViewport.scrollTo(0, 0)
+                    }
+                    activeGroup.categories.forEach(::addMember)
+                }
+                else -> groups.sortedBy { it.group.id != selected?.groupId() }.forEach { section ->
+                    val group = section.group
+                    addCategoryOption("${group.name} ›", group.icon, group.id == selected?.groupId()) {
+                        expandedCategoryGroups[activeDirection] = group.id
+                        renderDirectionAndCategories()
+                        categoryViewport.scrollTo(0, 0)
+                    }
+                }
             }
         }
 
@@ -666,6 +708,8 @@ object PaymentOverlay {
             option.setOnClickListener {
                 if (direction == value) return@setOnClickListener
                 direction = value
+                walletPicker.updateFunding(checkoutDetails.takeIf { it.direction == value }
+                    ?: checkoutDetails.copy(direction = "UNKNOWN", fundingHint = ""))
                 error.visibility = View.GONE
                 categoryViewport.scrollTo(0, 0)
                 renderDirectionAndCategories()
@@ -815,7 +859,7 @@ object PaymentOverlay {
         fun setFormSaving(saving: Boolean) {
             formSaving = saving
             val controls = listOf(confirm, cancel, open, noteButton, note, amountButton, amount, categorySearchButton, categorySearch) +
-                categoryButtons.values + directionOptions.map { it.second }
+                categoryButtons + directionOptions.map { it.second }
             controls.forEach { it.isEnabled = !saving }
             walletPicker.allowSelection(!saving)
             val waitingForReceipt = direct != null && directReceipt == null
@@ -1038,7 +1082,10 @@ object PaymentOverlay {
                     }
                     checkDuplicate()
                 }
-                if (merged.fundingHint != previous.fundingHint) walletPicker.updateFunding(merged)
+                if (merged.fundingHint != previous.fundingHint || merged.amountMinor != previous.amountMinor) {
+                    walletPicker.updateFunding(merged.takeIf { it.direction == direction }
+                        ?: merged.copy(direction = "UNKNOWN", fundingHint = ""))
+                }
                 kindLabel.text = kindCaption + if (merged.reviewRequired) " · 需核对" else ""
             },
             completeWeChatTransfer = direct?.let {
@@ -1155,7 +1202,7 @@ object PaymentOverlay {
 
         val selectedAccount: WalletAccount? get() = accounts.firstOrNull { it.id == selectedId }
         val waitingForSuggestedAccount: Boolean
-            get() = candidate.fundingHint.isNotBlank() && !hasLoadedAccounts && !hasUserChoice && !loadFailed
+            get() = candidate.walletSuggestionHint() != null && !hasLoadedAccounts && !hasUserChoice && !loadFailed
 
         private val summaryIcon = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
         private val summaryName = singleLineLabel("", 13f, ink, bold = true)
@@ -1265,9 +1312,10 @@ object PaymentOverlay {
             val message = when {
                 selectionRemoved -> "所选账户已移除，可重新选择。"
                 waitingForSuggestedAccount -> "正在匹配钱包账户…"
-                !isExpanded -> walletFundingCaption(candidate.fundingHint)
+                !isExpanded && current != null && !hasUserChoice && candidate.fundingHint.isEmpty() -> "按支付渠道预填，请核对"
+                !isExpanded -> candidate.walletSuggestionHint()?.let(::walletFundingCaption)
                     ?.takeIf { current == null }
-                    ?.let { if (candidate.fromCheckoutScreen) "付款方式：$it" else "通知付款方式：$it" }
+                    ?.let { "$it · 请在钱包中核对对应账户" }
                 loadFailed -> "无法加载钱包账户。"
                 !hasLoadedAccounts -> "正在加载钱包账户…"
                 accounts.isEmpty() -> "钱包中还没有账户。"

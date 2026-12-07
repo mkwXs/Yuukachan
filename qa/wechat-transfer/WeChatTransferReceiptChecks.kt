@@ -216,6 +216,14 @@ fun main() {
             complete(received)?.let { it.amountMinor == 70L && it.direction == "INCOME" } == true &&
                 complete(sent)?.let { it.amountMinor == 800L && it.direction == "EXPENSE" } == true
         },
+        "outgoing transfer reads a labeled payment account without retaining the bank name" to {
+            val labels = transferPaid + listOf("付款方式", "招商银行卡（尾号1234）")
+            val scoped = scoped(WeChatPaymentPage.TRANSFER, labels)
+            complete(labels)?.fundingHint == "CARD:1234" &&
+                complete(transferPaid + "支付方式：零钱")?.fundingHint == "WECHAT_BALANCE" &&
+                complete(transferPaid + "支付方式：零钱通")?.fundingHint == UNKNOWN_FUNDING_METHOD &&
+                scoped.none { "招商" in it }
+        },
         "split outgoing transfer combines amount and currency without assuming exact sibling order" to {
             val split = listOf("完成按钮", "支付成功图标", "¥", "0.01", "待", "示例甲", "确认收款")
             complete(split)?.amountMinor == 1L

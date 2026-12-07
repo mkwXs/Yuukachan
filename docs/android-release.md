@@ -32,14 +32,14 @@ Gradle Release 从 `ANDROID_KEYSTORE_PATH`、`ANDROID_STORE_PASSWORD`、`ANDROID
 
 ## 从提交代码到 APK 发布
 
-每个正式版本在 `app/build.gradle.kts` 设置新的 `versionName`，并增加 `versionCode`。当前工作树使用 `1.2.1` 和 `39`。版本 Tag 只接受 `vMAJOR.MINOR.PATCH`，必须与 APK 实际版本一致。先审查并提交工作树中的改动，再执行以下发布流程。
+每个正式版本在 `app/build.gradle.kts` 设置新的 `versionName`，并增加 `versionCode`。当前工作树使用 `1.2.2` 和 `40`。版本 Tag 只接受 `vMAJOR.MINOR.PATCH`，必须与 APK 实际版本一致。先审查并提交工作树中的改动，再执行以下发布流程。
 
 ```powershell
 Set-Location -LiteralPath 'D:\bill'
 git -c safe.directory=D:/bill status --short
 git -c safe.directory=D:/bill add --all
 git -c safe.directory=D:/bill diff --cached --stat
-git -c safe.directory=D:/bill commit -m "Release Yuukachan 1.2.1"
+git -c safe.directory=D:/bill commit -m "Release Yuukachan 1.2.2"
 if ($LASTEXITCODE -ne 0) { throw 'Git 提交失败，请先检查错误输出。' }
 git -c safe.directory=D:/bill push origin main
 if ($LASTEXITCODE -ne 0) { throw 'main 推送失败，请先检查错误输出。' }
@@ -50,9 +50,9 @@ gh run list --repo mkwXs/Yuukachan --workflow android-ci.yml --branch main --lim
 
 ```powershell
 Set-Location -LiteralPath 'D:\bill'
-git -c safe.directory=D:/bill tag -a v1.2.1 -m "Yuukachan 1.2.1"
+git -c safe.directory=D:/bill tag -a v1.2.2 -m "Yuukachan 1.2.2"
 if ($LASTEXITCODE -ne 0) { throw '版本 Tag 创建失败，请先检查错误输出。' }
-git -c safe.directory=D:/bill push origin refs/tags/v1.2.1
+git -c safe.directory=D:/bill push origin refs/tags/v1.2.2
 if ($LASTEXITCODE -ne 0) { throw '版本 Tag 推送失败，请先检查错误输出。' }
 gh run list --repo mkwXs/Yuukachan --workflow android-release.yml --limit 1
 ```

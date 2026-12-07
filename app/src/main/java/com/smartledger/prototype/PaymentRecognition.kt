@@ -4,6 +4,8 @@ import java.security.MessageDigest
 import java.text.Normalizer
 import java.util.UUID
 
+internal const val UNKNOWN_FUNDING_METHOD = "UNKNOWN_METHOD"
+
 data class PaymentCandidate(
     val amountMinor: Long,
     val merchant: String,
@@ -291,7 +293,11 @@ object PaymentRecognition {
         }
         return PaymentCandidate(
             amountMinor, merchant, channel, postedAtMillis, fingerprint,
-            fundingHint = fundingHint,
+            fundingHint = fundingHint.ifEmpty {
+                // A stated but unmapped funding method must never become a channel balance.
+                if (text.lineSequence().flatMap { fieldSeparator.splitToSequence(it) }
+                        .any { methodLine.matches(it.trim()) }) UNKNOWN_FUNDING_METHOD else ""
+            },
             direction = direction,
             eventKind = eventKind,
             reviewRequired = strict == null || strict.reviewRequired || messageOnly,
@@ -619,7 +625,7 @@ object PaymentRecognition {
                 else -> ""
             }
             WECHAT -> when (method) {
-                "零钱", "微信零钱" -> "WECHAT_BALANCE"
+                "零钱", "微信零钱", "微信余额", "微信支付余额" -> "WECHAT_BALANCE"
                 else -> ""
             }
             else -> ""

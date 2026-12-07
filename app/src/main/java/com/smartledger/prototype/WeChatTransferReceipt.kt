@@ -29,7 +29,7 @@ private const val WECHAT_FIELD_CLOCK = "$WECHAT_PACKET_CLOCK(?::[0-5][0-9])?"
 private const val WECHAT_PACKET_TOTAL_FIELD = "[1-9][0-9]{0,4} *个红包[ ,、]*共"
 private val wechatMergedBoundary = Regex(
     "[ ,、]+(?=(?:[✓✔√☑✅○●◯]+ *)?(?:你已收款|资金已存入零钱|支付成功|付款成功|待你收款|待[^,]{0,64}确认收款|完成|返回|关闭|更多|" +
-        "转账时间|收款时间|转账金额|付款金额|收款金额|到账金额|领取金额|实领金额|转账单号|支付单号|交易单号|交易号|零钱余额|账单详情|" +
+        "转账时间|收款时间|转账金额|付款金额|收款金额|到账金额|领取金额|实领金额|付款方式|支付方式|扣款方式|资金来源|转账单号|支付单号|交易单号|交易号|零钱余额|账单详情|" +
         "收款(?:按钮|[ ,、]|$)|1 *天内未确认|" +
         "已存入零钱|回复表情到聊天|红包金额|等待对方领取|待对方领取|未领取的红包|$WECHAT_PACKET_TOTAL_FIELD|" +
         "(?:(?:该|此)?红包|转账)?(?:已退款|已退回|退款成功|已发起退款|退款中|已过期|已失效|发送失败|支付失败)|" +
@@ -76,6 +76,9 @@ private val wechatClaimedPacketTotal = Regex("1 *个红包 *共 *(?:($WECHAT_REC
 private val wechatClaimedPacketClock = Regex(WECHAT_PACKET_CLOCK)
 private val wechatFieldPacketTotal = Regex("$WECHAT_PACKET_TOTAL_FIELD *(?:($WECHAT_RECEIPT_NUMBER) *元)?")
 private val wechatFieldAmountNames = listOf("转账金额", "交易金额", "付款金额", "收款金额", "到账金额", "红包金额", "已领金额", "领取金额", "实领金额", "金额")
+private val wechatFundingField = Regex("(付款方式|支付方式|扣款方式|资金来源)[ :]*(.{0,48})")
+private const val WECHAT_FUNDING_FIELD_OPEN = "付款方式:"
+private const val WECHAT_FUNDING_FIELD_HINT = "付款方式提示:"
 private val wechatPacketFieldNames = listOf("红包金额", "已领金额", "领取金额", "实领金额", "微信红包", "红包详情", "红包", "金额")
 private val wechatBalancePrefixes = listOf("零钱余额", "账户余额", "余额")
 private val wechatFieldClock = Regex(WECHAT_FIELD_CLOCK)
@@ -144,6 +147,14 @@ internal fun weChatPaymentLabels(page: WeChatPaymentPage?, raw: String, previous
 }
 
 private fun scopeWeChatLabel(page: WeChatPaymentPage, value: String, previous: String?): String? {
+    wechatFundingField.matchEntire(value)?.let { field ->
+        val method = field.groupValues[2]
+        return if (method.isEmpty()) WECHAT_FUNDING_FIELD_OPEN else safeWeChatFundingLabel(method)
+    }
+    if (previous == WECHAT_FUNDING_FIELD_OPEN) {
+        val hint = PaymentRecognition.fundingFromMethod(PaymentSources.WECHAT, value)
+        if (hint?.isNotEmpty() == true) return WECHAT_FUNDING_FIELD_HINT + hint
+    }
     if (previous?.trimEnd(':', ' ') in wechatPaymentIdFields && isWeChatTransferReceiptIdValue(value)) return value
     if (wechatPaymentIdFields.any { isReceiptField(value, it) }) return value
     if (value in wechatPaymentPageHeadings || value in wechatPageOtherHeadings ||
@@ -494,7 +505,7 @@ internal fun recognizeWeChatPaymentPage(
         channel = PaymentSources.channel(packageName) ?: return null,
         paidAtMillis = observedAtMillis,
         fingerprint = fingerprint,
-        fundingHint = if (result.direction == "INCOME") "WECHAT_BALANCE" else "",
+        fundingHint = if (result.direction == "INCOME") "WECHAT_BALANCE" else readWeChatFundingHint(clean),
         direction = result.direction,
         eventKind = result.eventKind,
         fromCheckoutScreen = true,
@@ -502,6 +513,19 @@ internal fun recognizeWeChatPaymentPage(
 }
 
 private data class WeChatPaymentResult(val amountMinor: Long, val direction: String, val eventKind: String)
+
+private fun safeWeChatFundingLabel(method: String): String =
+    WECHAT_FUNDING_FIELD_HINT + PaymentRecognition.fundingFromMethod(PaymentSources.WECHAT, method)
+        .orEmpty().ifEmpty { UNKNOWN_FUNDING_METHOD }
+
+internal fun readWeChatFundingHint(labels: List<String>): String {
+    val hints = labels.mapNotNull { label ->
+        if (label.startsWith(WECHAT_FUNDING_FIELD_HINT)) label.removePrefix(WECHAT_FUNDING_FIELD_HINT)
+        else wechatFundingField.matchEntire(label)?.groupValues?.get(2)?.takeIf(String::isNotBlank)
+            ?.let { safeWeChatFundingLabel(it).removePrefix(WECHAT_FUNDING_FIELD_HINT) }
+    }.distinct()
+    return hints.singleOrNull() ?: if (hints.isNotEmpty() || WECHAT_FUNDING_FIELD_OPEN in labels) UNKNOWN_FUNDING_METHOD else ""
+}
 
 /** A claim list confirms the packet's amount, but does not identify the viewer as sender or receiver. */
 internal fun weChatClaimedPacketListAmount(labels: List<String>): Long? {

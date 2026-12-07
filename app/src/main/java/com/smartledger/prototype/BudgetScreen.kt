@@ -254,6 +254,8 @@ private fun BudgetEditorDialog(
     var selectedId by rememberSaveable { mutableStateOf(initial?.categoryId ?: initialCategoryId) }
     var amount by rememberSaveable { mutableStateOf(initial?.limitMinor?.let(::formatAmountMinor).orEmpty()) }
     var menu by remember { mutableStateOf(false) }
+    var categoryGroupId by remember { mutableStateOf<String?>(null) }
+    val categoryGroups = remember(categories) { groupLedgerCategories(categories) }
     val category = categories.firstOrNull { it.id == selectedId }
     val name = if (selectedId == null) "总预算" else category?.name ?: initial?.categoryName.orEmpty()
     val amountMinor = parseBudgetAmountMinor(amount)
@@ -265,11 +267,19 @@ private fun BudgetEditorDialog(
             Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("${month.year}年${month.monthValue}月", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (fixedTarget) Text(name, fontWeight = FontWeight.Bold) else Box {
-                    OutlinedButton(onClick = { menu = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("$name ▾") }
+                    OutlinedButton(onClick = { categoryGroupId = null; menu = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("$name ▾") }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text("总预算") }, onClick = { selectedId = null; menu = false })
-                        categories.forEach { item ->
-                            DropdownMenuItem(text = { Text(item.name) }, onClick = { selectedId = item.id; menu = false })
+                        val section = categoryGroups.firstOrNull { it.group.id == categoryGroupId }
+                        if (section == null) {
+                            DropdownMenuItem(text = { Text("总预算") }, onClick = { selectedId = null; menu = false })
+                            categoryGroups.forEach { group ->
+                                DropdownMenuItem(text = { Text("${group.group.name} ›") }, onClick = { categoryGroupId = group.group.id })
+                            }
+                        } else {
+                            DropdownMenuItem(text = { Text("‹ 返回大类") }, onClick = { categoryGroupId = null })
+                            section.categories.forEach { item ->
+                                DropdownMenuItem(text = { Text(item.name) }, onClick = { selectedId = item.id; menu = false })
+                            }
                         }
                     }
                 }

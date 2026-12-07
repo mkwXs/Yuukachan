@@ -428,6 +428,7 @@ class CheckoutScreenService : AccessibilityService() {
             return showWeChatPageEditor(
                 visit, amount ?: 0L, transferTime ?: now,
                 identity ?: transferTime?.let { "transfer:$it|$amount" } ?: visit.key, direction = "INCOME",
+                fundingHint = "WECHAT_BALANCE",
             )
         }
         val candidate = if (observed != null && receiptKey != current.occurrenceKey) recognize(current.occurrenceKey) else observed
@@ -444,6 +445,7 @@ class CheckoutScreenService : AccessibilityService() {
                     visit, amount ?: 0L, timestamp ?: now,
                     timestamp?.let { "transfer:$it|$amount" } ?: visit.key,
                     direction = if (page == WeChatReminderPage.RECEIVED_PACKET) "INCOME" else "",
+                    fundingHint = if (page == WeChatReminderPage.RECEIVED_PACKET) "WECHAT_BALANCE" else readWeChatFundingHint(matchedLabels),
                 )
             }
             if (labels.any { it !in WECHAT_PAGE_CHROME } || wechatPageVisit?.windowId != windowId) {
@@ -586,9 +588,10 @@ class CheckoutScreenService : AccessibilityService() {
         paidAt: Long,
         reference: String = visit.key,
         direction: String = "",
+        fundingHint: String = "",
     ): String? {
         if (visit.presented) {
-            fillWeChatPageAmount(visit, amount)
+            fillWeChatPageDetails(visit, amount, fundingHint)
             return null
         }
         val candidate = PaymentCandidate(
@@ -597,6 +600,7 @@ class CheckoutScreenService : AccessibilityService() {
             channel = "微信支付",
             paidAtMillis = paidAt,
             fingerprint = checkoutFingerprint("wechat-page-editor", PaymentSources.WECHAT, reference),
+            fundingHint = fundingHint,
             direction = direction,
             eventKind = visit.page.kind.name,
             fromCheckoutScreen = true,
@@ -613,7 +617,7 @@ class CheckoutScreenService : AccessibilityService() {
 
     private fun showWeChatPacketOnEntry(visit: WeChatPageVisit, candidate: PaymentCandidate) {
         if (visit.presented) {
-            fillWeChatPageAmount(visit, candidate.amountMinor)
+            fillWeChatPageDetails(visit, candidate.amountMinor, candidate.fundingHint)
             return
         }
         if (visit.packetWrite?.isActive == true) return
@@ -650,10 +654,13 @@ class CheckoutScreenService : AccessibilityService() {
         }
     }
 
-    private fun fillWeChatPageAmount(visit: WeChatPageVisit, amount: Long) {
+    private fun fillWeChatPageDetails(visit: WeChatPageVisit, amount: Long, fundingHint: String) {
         val editor = visit.pageEditorCandidate ?: return
-        if (editor.amountMinor != 0L || amount <= 0L) return
-        val filled = editor.copy(amountMinor = amount)
+        val filled = editor.copy(
+            amountMinor = editor.amountMinor.takeIf { it > 0 } ?: amount,
+            fundingHint = editor.fundingHint.ifEmpty { fundingHint },
+        )
+        if (filled == editor) return
         visit.pageEditorCandidate = filled
         PaymentOverlay.enrichCheckout(filled)
     }

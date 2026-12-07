@@ -70,6 +70,7 @@ internal fun CategoryManager(
 ) {
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable(direction) { mutableStateOf("") }
+    var expandedGroup by rememberSaveable(direction) { mutableStateOf<String?>(null) }
     val ready = catalog as? CategoryCatalog.Ready
     if (onBack != null) BackHandler(enabled = editing == null, onBack = onBack)
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
@@ -119,49 +120,73 @@ internal fun CategoryManager(
                     contentPadding = PaddingValues(vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    val results = catalog.categories.filter { it.type == direction && it.name.categoryNameKey().contains(query.categoryNameKey()) }
-                    if (results.isEmpty()) item { Text("没有匹配的分类", Modifier.padding(vertical = 16.dp)) }
-                    items(results, key = { it.id }) { category ->
-                        val glyphColor = when (category.icon) {
-                            "food", "health", "heart" -> Color(0xFF1C86BD)
-                            "transit", "business", "transfer" -> Color(0xFF128DA0)
-                            "home", "shopping", "gift" -> Color(0xFF4C9BC8)
-                            "salary", "bonus" -> Color(0xFF187E91)
-                            else -> MaterialTheme.colorScheme.primary
-                        }
-                        Surface(
-                            onClick = { editing = category.id },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = categoryCorner,
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        ) {
-                            Row(
-                                Modifier.heightIn(min = 54.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    val groups = groupLedgerCategories(catalog.categories.filter { it.type == direction }, query)
+                    if (groups.isEmpty()) item { Text("没有匹配的分类", Modifier.padding(vertical = 16.dp)) }
+                    groups.forEach { section ->
+                        val group = section.group
+                        val expanded = expandedGroup == group.id || query.isNotBlank()
+                        item(key = "group:${group.id}") {
+                            Surface(
+                                onClick = { expandedGroup = if (expanded) null else group.id },
+                                enabled = query.isBlank(),
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = categoryCorner,
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
                             ) {
-                                Box(
-                                    Modifier.size(34.dp).background(glyphColor.copy(alpha = .12f), RoundedCornerShape(8.dp))
-                                        .border(1.dp, glyphColor.copy(alpha = .28f), RoundedCornerShape(8.dp)),
-                                    contentAlignment = Alignment.Center,
+                                Row(
+                                    Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    CompositionLocalProvider(LocalContentColor provides glyphColor) {
-                                        CategoryGlyph(category.icon, Modifier.size(21.dp))
-                                    }
+                                    CategoryGlyph(group.icon, Modifier.size(22.dp))
+                                    Text(group.name, Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                                    Text("${section.categories.size} 项 ${if (expanded) "▴" else "▾"}",
+                                        style = MaterialTheme.typography.labelMedium)
                                 }
-                                Text(
-                                    category.name,
-                                    Modifier.weight(1f),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    "编辑",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                )
+                            }
+                        }
+                        if (expanded) items(section.categories, key = { it.id }) { category ->
+                            val glyphColor = when (category.icon) {
+                                "food", "health", "heart" -> Color(0xFF1C86BD)
+                                "transit", "business", "transfer" -> Color(0xFF128DA0)
+                                "home", "shopping", "gift" -> Color(0xFF4C9BC8)
+                                "salary", "bonus" -> Color(0xFF187E91)
+                                else -> MaterialTheme.colorScheme.primary
+                            }
+                            Surface(
+                                onClick = { editing = category.id },
+                                modifier = Modifier.fillMaxWidth().padding(start = 12.dp),
+                                shape = categoryCorner,
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            ) {
+                                Row(
+                                    Modifier.heightIn(min = 54.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        Modifier.size(34.dp).background(glyphColor.copy(alpha = .12f), RoundedCornerShape(8.dp))
+                                            .border(1.dp, glyphColor.copy(alpha = .28f), RoundedCornerShape(8.dp)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        CompositionLocalProvider(LocalContentColor provides glyphColor) {
+                                            CategoryGlyph(category.icon, Modifier.size(21.dp))
+                                        }
+                                    }
+                                    Text(
+                                        category.name,
+                                        Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        "编辑",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                    )
+                                }
                             }
                         }
                     }
