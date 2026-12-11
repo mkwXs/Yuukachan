@@ -58,9 +58,9 @@ interface LedgerDao {
         SELECT * FROM ledger_entries
         WHERE amountMinor = :amountMinor AND currency = :currency
             AND paidAtMillis BETWEEN :earliest AND :latest
-            AND type IN ('EXPENSE', 'INCOME')
+            AND (type IN ('EXPENSE', 'INCOME') OR (:includeRepayments AND type = 'REPAYMENT'))
             AND refundOfEntryId IS NULL
-            AND (:direction IS NULL OR type = :direction)
+            AND (:direction IS NULL OR type = :direction OR (:direction = 'INCOME' AND type = 'REPAYMENT'))
             AND (:excludedId IS NULL OR id != :excludedId)
             AND (:simulated = (source = 'SIMULATED'))
         """,
@@ -73,6 +73,7 @@ interface LedgerDao {
         direction: String?,
         excludedId: String?,
         simulated: Boolean,
+        includeRepayments: Boolean = false,
     ): List<LedgerEntry>
 
     @Query(

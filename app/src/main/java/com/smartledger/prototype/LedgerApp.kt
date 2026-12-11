@@ -1072,6 +1072,7 @@ private fun PaymentScanBadge(disposition: PaymentScanDisposition) {
 private fun EntryCard(entry: LedgerEntry, category: LedgerCategory?, onEdit: (LedgerEntry) -> Unit) {
     val isTransfer = entry.type == "TRANSFER"
     val isRefund = entry.refundOfEntryId != null
+    val isRepayment = entry.isCreditRepayment
     val categoryName = category?.name ?: entry.category
     val paidAt = remember(entry.paidAtMillis) {
         Instant.ofEpochMilli(entry.paidAtMillis).atZone(ZoneId.systemDefault()).format(dateFormat)
@@ -1094,12 +1095,13 @@ private fun EntryCard(entry: LedgerEntry, category: LedgerCategory?, onEdit: (Le
                 else -> MaterialTheme.colorScheme.primary
             }
             Box(Modifier.background(categoryTint.copy(alpha = .13f), RoundedCornerShape(8.dp)).padding(8.dp)) {
-                CategoryGlyph(if (isTransfer) "transfer" else category?.icon ?: "bill", Modifier.size(25.dp))
+                CategoryGlyph(if (isTransfer || isRepayment) "transfer" else category?.icon ?: "bill", Modifier.size(25.dp))
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val title = when {
                     isTransfer -> "账户转账"
                     isRefund -> "退款订单"
+                    isRepayment -> "还款"
                     else -> entry.merchant.ifBlank { categoryName }
                 }
                 Text(title, style = MaterialTheme.typography.titleMedium)
@@ -1127,6 +1129,10 @@ private fun EntryCard(entry: LedgerEntry, category: LedgerCategory?, onEdit: (Le
                                 "测试账单".takeIf { entry.source == "SIMULATED" }.orEmpty(),
                             ).filter(String::isNotBlank).joinToString(" · ")
                         }
+                        isRepayment -> {
+                            listOf(entry.merchant, entry.channel, channel).filter(String::isNotBlank)
+                                .distinct().joinToString(" · ")
+                        }
                         else -> {
                             category?.let { CategoryGlyph(it.icon, Modifier.size(15.dp)) }
                             listOf(categoryName, sourceLabel, channel,
@@ -1134,7 +1140,9 @@ private fun EntryCard(entry: LedgerEntry, category: LedgerCategory?, onEdit: (Le
                             ).filter(String::isNotBlank).joinToString(" · ")
                         }
                     }
-                    Text(description, style = MaterialTheme.typography.bodySmall)
+                    if (!isRepayment || description.isNotBlank()) {
+                        Text(description, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
                 Text(paidAt, style = MaterialTheme.typography.bodySmall)
                 entry.walletAccountName?.takeUnless { isTransfer }?.let {
@@ -1144,7 +1152,7 @@ private fun EntryCard(entry: LedgerEntry, category: LedgerCategory?, onEdit: (Le
             }
             Column(horizontalAlignment = Alignment.End) {
                 val isIncome = entry.type == "INCOME"
-                val sign = if (isIncome) "+" else if (isTransfer) "" else "−"
+                val sign = if (isIncome) "+" else if (isTransfer || isRepayment) "" else "−"
                 Text(
                     "${sign}¥${formatAmountMinor(entry.amountMinor)}",
                     style = MaterialTheme.typography.titleMedium,
@@ -1182,7 +1190,8 @@ private fun LedgerEditor(
     onContinueDuplicate: () -> Unit,
 ) {
     val candidate = draft.candidate
-    val startingMerchant = draft.original?.merchant ?: candidate?.merchant.orEmpty()
+    val original = draft.original
+    val startingMerchant = original?.merchant ?: candidate?.merchant.orEmpty()
     val startingAmount = (draft.original?.amountMinor ?: candidate?.amountMinor)?.takeIf { it > 0L }
     var amount by rememberSaveable { mutableStateOf(startingAmount?.let(::formatAmountMinor).orEmpty()) }
     var expenseCategoryId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1191,7 +1200,7 @@ private fun LedgerEditor(
     var note by rememberSaveable { mutableStateOf(draft.original?.note.orEmpty()) }
     var triedSave by rememberSaveable { mutableStateOf(false) }
     var type by rememberSaveable {
-        mutableStateOf(draft.original?.type ?: candidate?.direction ?: "EXPENSE")
+        mutableStateOf(original?.type?.paymentDirection() ?: candidate?.direction ?: "EXPENSE")
     }
     var channel by rememberSaveable { mutableStateOf(draft.original?.channel ?: candidate?.channel.orEmpty()) }
     var paidAtMillis by rememberSaveable {
@@ -1202,7 +1211,7 @@ private fun LedgerEditor(
     val manual = draft.isManualNew || draft.original?.source in setOf("MANUAL", "IMPORTED")
     val activeCategories = ledgerCategories.filter { it.type == type }
     val categoryId = if (type == "INCOME") incomeCategoryId else expenseCategoryId
-    val sameDirectionEntry = draft.original?.takeIf { it.type == type }
+    val sameDirectionEntry = original?.takeIf { it.type == type }
     val originalCategory = sameDirectionEntry?.let { categoryForEntry(ledgerCategories, it) }
     val legacyName = sameDirectionEntry?.category?.takeIf { originalCategory == null && categoryId == null }
     val selectedCategory = activeCategories.firstOrNull { it.id == categoryId } ?: originalCategory
@@ -1219,7 +1228,8 @@ private fun LedgerEditor(
     val defaultWalletId = walletCandidate?.let { defaultWalletAccountId(it, walletAccounts) }
     val selectedWalletId = if (walletOverridden) walletOverrideId else draft.original?.walletAccountId ?: defaultWalletId
     val selectedWallet = walletAccounts.firstOrNull { it.id == selectedWalletId }
-    val snapshotName = draft.original?.takeIf { it.walletAccountId == selectedWalletId }?.walletAccountName
+    val repayment = shouldRecordCreditRepayment(type, selectedWalletId, selectedWallet, draft.isSimulated, original)
+    val snapshotName = original?.takeIf { it.walletAccountId == selectedWalletId }?.walletAccountName
     val selectedWalletName = selectedWallet?.name ?: snapshotName
     val walletMissing = selectedWalletId != null && selectedWalletName == null
     val waitingForWallet = walletCandidate?.walletSuggestionHint() != null &&
@@ -1287,6 +1297,9 @@ private fun LedgerEditor(
             val focusManager = LocalFocusManager.current
             val compactHeight = minOf(560.dp, maxHeight * 0.8f)
             val title = when {
+                repayment && draft.isManualNew -> "记录还款"
+                repayment && draft.isNew -> "确认还款"
+                repayment -> "编辑还款"
                 draft.isManualNew -> "手动记账"
                 draft.isNew && draft.isSimulated -> "确认测试账单"
                 draft.isNew && candidate?.reviewRequired == false -> "识别成功 · 确认${paymentKindLabel(candidate.eventKind)}"
@@ -1338,6 +1351,7 @@ private fun LedgerEditor(
                             amount = amount,
                             onAmountChange = { if (it.length <= 12) amount = it },
                             type = type,
+                            repayment = repayment,
                             onTypeChange = { type = it },
                             selectableDirection = selectableDirection,
                             enabled = !saving,
@@ -1370,7 +1384,13 @@ private fun LedgerEditor(
                                 walletOverrideId = it
                             },
                         )
-                        if (directionValid) {
+                        if (repayment) {
+                            Text(
+                                if (selectedWallet != null) "还款用于恢复所选账户的可用额度。" else "将保留这笔还款记录。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else if (directionValid) {
                             BillCategoryRow(
                                 categories = activeCategories,
                                 selectedId = selectedCategory?.id,
@@ -1478,9 +1498,10 @@ private fun LedgerEditor(
                                 amountMinor?.takeIf { directionValid }?.let {
                                     focusManager.clearFocus()
                                     onConfirm(
-                                        it, selectedCategory?.name ?: legacyName ?: "其他",
+                                        it, if (repayment) "还款" else selectedCategory?.name ?: legacyName ?: "其他",
                                         merchant, note, type, channel, paidAtMillis, selectedWalletId, selectedWalletName,
-                                        selectedCategory?.id ?: sameDirectionEntry?.categoryId?.takeIf { legacyName != null },
+                                        if (repayment) null else selectedCategory?.id
+                                            ?: sameDirectionEntry?.categoryId?.takeIf { legacyName != null },
                                     )
                                 }
                             },
@@ -1498,6 +1519,7 @@ private fun BillAmountRow(
     amount: String,
     onAmountChange: (String) -> Unit,
     type: String,
+    repayment: Boolean,
     onTypeChange: (String) -> Unit,
     selectableDirection: Boolean,
     enabled: Boolean,
@@ -1527,21 +1549,21 @@ private fun BillAmountRow(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 field(Modifier.weight(1f))
-                BillDirectionPicker(type, enabled, onTypeChange)
+                BillDirectionPicker(type, repayment, enabled, onTypeChange)
             }
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 field(Modifier.fillMaxWidth())
-                BillDirectionPicker(type, enabled, onTypeChange)
+                BillDirectionPicker(type, repayment, enabled, onTypeChange)
             }
         }
     }
 }
 
 @Composable
-private fun BillDirectionPicker(type: String, enabled: Boolean, onChange: (String) -> Unit) {
+private fun BillDirectionPicker(type: String, repayment: Boolean, enabled: Boolean, onChange: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val options = listOf("EXPENSE" to "支出", "INCOME" to "收入")
+    val options = listOf("EXPENSE" to "支出", "INCOME" to (if (repayment) "还款" else "收入"))
     val shape = RoundedCornerShape(6.dp)
     Row(
         Modifier.clip(shape).background(colors.surfaceContainer).selectableGroup().padding(horizontal = 2.dp),

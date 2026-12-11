@@ -199,6 +199,156 @@ class WalletBalanceIntegrationTest {
     }
 
     @Test
+    fun creditRepaymentsRestoreAvailableCreditWithoutPostingIncome() = withDb {
+        addAccount()
+        walletDao().upsert(WalletAccount("credit", "信用卡", "CREDIT_CARD", 0, 900, 1_000))
+        walletDao().upsert(WalletAccount("later", "花呗", "PAY_LATER", 0, 350, 500))
+
+        val repayments = listOf(
+            addLedgerEntry(bill("card-payment", 50, "INCOME", "credit")),
+            addLedgerEntry(bill("later-payment", 75, "INCOME", "later")),
+        )
+        for (repayment in repayments) {
+            assertEquals("REPAYMENT", repayment.type)
+            assertEquals("还款", repayment.category)
+            assertTrue(repayment.tracksCredit)
+            assertFalse(repayment.tracksWalletBalance)
+            assertEquals(repayment, ledgerDao().findById(repayment.id))
+        }
+        val accounts = walletDao().observeAccounts().first()
+        val totals = walletTotals(accounts)
+        assertEquals(950L, available("credit"))
+        assertEquals(425L, available("later"))
+        assertEquals(50L.toBigInteger(), totals.creditCardDebts)
+        assertEquals(75L.toBigInteger(), totals.payLaterDebts)
+        assertEquals(10_000L.toBigInteger(), totals.assets)
+        assertEquals(9_875L.toBigInteger(), totals.netAssets)
+
+        addLedgerEntry(bill("actual-income", 100, "INCOME"))
+        val dated = datedLedgerEntries(ledgerDao().observeEntries().first(), ZoneOffset.UTC)
+        assertEquals(LedgerTotals(income = 100, expense = 0), ledgerTotals(dated))
+
+        for (repayment in repayments) {
+            deleteLedgerEntry(repayment.id)
+            deleteLedgerEntry(repayment.id)
+        }
+        assertEquals(900L, available("credit"))
+        assertEquals(350L, available("later"))
+        assertEquals(10_100L, balance())
+    }
+
+    @Test
+    fun confirmedCreditRepaymentRollsBackOnFailureAndOnlyPostsOnce() = withDb {
+        walletDao().upsert(WalletAccount("later", "月付", "PAY_LATER", 0))
+        val detected = candidate("repayment", 40, "INCOME")
+        assertTrue(paymentInboxDao().offer(detected))
+        expectFailure<CreditLimitNotConfiguredException> {
+            confirmPayment(detected.fingerprint, detected.bill("later"))
+        }
+        assertNotNull(paymentInboxDao().pendingCandidate(detected.fingerprint))
+        assertNull(ledgerDao().findById(detected.fingerprint))
+
+        walletDao().upsert(WalletAccount("later", "月付", "PAY_LATER", 0, 400, 500))
+        val saved = checkNotNull(confirmPayment(detected.fingerprint, detected.bill("later")))
+        assertEquals("REPAYMENT", saved.type)
+        assertEquals("later", saved.walletAccountId)
+        assertNull(confirmPayment(detected.fingerprint, detected.bill("later")))
+        assertFalse(paymentInboxDao().offer(detected))
+
+        val repeated = detected.copy(fingerprint = "other-fingerprint")
+        assertTrue(paymentInboxDao().offer(repeated))
+        expectFailure<PossibleDuplicateBillException> {
+            confirmPayment(repeated.fingerprint, repeated.bill("later"))
+        }
+        assertTrue(paymentInboxDao().ignore(repeated.fingerprint))
+        assertNull(confirmPayment(repeated.fingerprint, repeated.bill("later")))
+        assertEquals(440L, available("later"))
+        assertEquals(listOf(saved), ledgerDao().observeEntries().first())
+
+        val simulated = detected.copy(fingerprint = "simulated-repayment", simulated = true)
+        assertTrue(paymentInboxDao().offer(simulated))
+        val testBill = checkNotNull(confirmPayment(simulated.fingerprint, simulated.bill("later")))
+        assertEquals("INCOME", testBill.type)
+        assertFalse(testBill.tracksCredit)
+        assertEquals(440L, available("later"))
+    }
+
+    @Test
+    fun directWeChatReceiptKeepsItsSubtypeWhenRecordedAsRepayment() = withDb {
+        walletDao().upsert(WalletAccount("credit", "信用卡", "CREDIT_CARD", 0, 600, 710))
+        val receipt = candidate("receipt-to-credit", 65, "INCOME")
+            .copy(eventKind = "TRANSFER", fromCheckoutScreen = true)
+        val saved = checkNotNull(saveConfirmedWeChatTransfer(receipt, receipt.bill("credit")))
+        assertEquals("REPAYMENT", saved.type)
+        assertEquals("TRANSFER", saved.eventKind)
+        assertEquals(665L, available("credit"))
+        assertNull(saveConfirmedWeChatTransfer(receipt, receipt.bill("credit")))
+        deleteLedgerEntry(saved.id)
+        assertEquals(600L, available("credit"))
+    }
+
+    @Test
+    fun repaymentEditsReverseTheOldPostingAndApplyTheNewOne() = withDb {
+        addAccount()
+        walletDao().upsert(WalletAccount("credit", "信用卡", "CREDIT_CARD", 0, 900, 1_000))
+        walletDao().upsert(WalletAccount("later", "月付", "PAY_LATER", 0, 380, 500))
+        walletDao().upsert(WalletAccount("incomplete", "花呗", "PAY_LATER", 0))
+
+        val original = addLedgerEntry(bill("repayment", 60, "INCOME", "credit"))
+        val edited = editLedgerEntry(original.copy(amountMinor = 40))
+        assertEquals(940L, available("credit"))
+        expectFailure<CreditLimitNotConfiguredException> {
+            editLedgerEntry(edited.copy(walletAccountId = "incomplete"))
+        }
+        assertEquals(edited, ledgerDao().findById(edited.id))
+        assertEquals(940L, available("credit"))
+
+        val moved = editLedgerEntry(edited.copy(walletAccountId = "later"))
+        assertEquals("REPAYMENT", moved.type)
+        assertEquals(900L, available("credit"))
+        assertEquals(420L, available("later"))
+
+        val expense = editLedgerEntry(moved.copy(type = "EXPENSE"))
+        assertEquals(340L, available("later"))
+        val income = editLedgerEntry(expense.copy(type = "INCOME", walletAccountId = "funds"))
+        assertEquals("INCOME", income.type)
+        assertEquals(380L, available("later"))
+        assertEquals(10_040L, balance())
+        deleteLedgerEntry(income.id)
+        assertEquals(10_000L, balance())
+    }
+
+    @Test
+    fun existingCreditIncomeDoesNotChangeCreditWhenEditedOrDeleted() = withDb {
+        walletDao().upsert(WalletAccount("credit", "信用卡", "CREDIT_CARD", 0, 800, 1_000))
+        val legacy = bill("legacy-income", 90, "INCOME", "credit").copy(tracksCredit = true)
+        ledgerDao().insert(legacy)
+
+        val edited = editLedgerEntry(legacy.copy(amountMinor = 50, note = "旧记录"))
+        assertEquals("INCOME", edited.type)
+        assertEquals(800L, available("credit"))
+        deleteLedgerEntry(edited.id)
+        assertEquals(800L, available("credit"))
+    }
+
+    @Test
+    fun creditDirectionEditChecksTheFinalExactAmountAndRollsBackOverflow() = withDb {
+        walletDao().upsert(WalletAccount("credit", "信用卡", "CREDIT_CARD", 0, -1, Long.MAX_VALUE))
+        val expense = addLedgerEntry(bill("large-entry", Long.MAX_VALUE, accountId = "credit"))
+        assertEquals(Long.MIN_VALUE, available("credit"))
+
+        val repayment = editLedgerEntry(expense.copy(type = "INCOME"))
+        assertEquals("REPAYMENT", repayment.type)
+        assertEquals(Long.MAX_VALUE - 1, available("credit"))
+        expectFailure<ArithmeticException> { addLedgerEntry(bill("overflow", 2, "INCOME", "credit")) }
+        assertNull(ledgerDao().findById("overflow"))
+        assertEquals(Long.MAX_VALUE - 1, available("credit"))
+
+        deleteLedgerEntry(repayment.id)
+        assertEquals(-1L, available("credit"))
+    }
+
+    @Test
     fun failedLedgerInsertRevertsWalletAndPendingStatus() = withDb {
         addAccount()
         val candidate = candidate("fails", 321)

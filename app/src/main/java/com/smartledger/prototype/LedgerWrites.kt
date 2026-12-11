@@ -6,7 +6,7 @@ import java.math.BigInteger
 internal sealed class LedgerWriteException(message: String) : IllegalStateException(message)
 
 internal class CreditLimitNotConfiguredException :
-    LedgerWriteException("请先到钱包为该账户填写可用额度，再确认这笔支出。")
+    LedgerWriteException("请先到钱包为该账户填写可用额度，再保存这笔账单。")
 
 internal class WalletAccountUnavailableException :
     LedgerWriteException("所选账户已删除，请重新选择账户。")
@@ -33,6 +33,7 @@ internal suspend fun LedgerDatabase.findPossibleDuplicate(query: SimilarBillQuer
         direction = query.type.takeUnless { it == "UNKNOWN" },
         excludedId = query.excludedId,
         simulated = query.source == "SIMULATED",
+        includeRepayments = query.source != "IMPORTED",
     )
     return selectPossibleDuplicate(query, candidates)
 }
@@ -62,10 +63,10 @@ internal suspend fun LedgerDatabase.deleteLedgerEntry(id: String) = withTransact
         if (ledgerDao().refundedAmountMinor(id) > 0L) {
             throw RefundWriteException("请先删除关联退款，再删除原账单。")
         }
-        val expense = previous.creditExpense()
-        if (expense != 0L) {
+        val creditDelta = previous.creditDelta()
+        if (creditDelta.signum() != 0) {
             val account = previous.walletAccountId?.let { walletDao().findById(it) }
-            changeAvailableCredit(account, expense)
+            changeAvailableCredit(account, creditDelta.negate())
         }
     }
     if (previous.tracksWalletBalance) {
@@ -152,7 +153,7 @@ private suspend fun LedgerDatabase.confirmPendingPayment(
 
 private fun LedgerEntry.similarBillQuery() = SimilarBillQuery(
     amountMinor = amountMinor,
-    type = type,
+    type = type.paymentDirection(),
     channel = channel,
     eventKind = eventKind,
     paidAtMillis = paidAtMillis,
@@ -174,8 +175,17 @@ private suspend fun LedgerDatabase.saveLedgerEntry(
     if (entry.type == "TRANSFER" || previous?.type == "TRANSFER") {
         throw WalletTransferWriteException("请通过转账编辑页处理账户互转。")
     }
+    val account = entry.walletAccountId?.let { id ->
+        walletDao().findById(id) ?: run {
+            if (id != previous?.walletAccountId) throw WalletAccountUnavailableException()
+            null
+        }
+    }
+    val sameAccount = previous != null && previous.walletAccountId == entry.walletAccountId
+    val repayment = shouldRecordCreditRepayment(entry.type, entry.walletAccountId, account, entry.source == "SIMULATED", previous)
+    val savedType = if (repayment) "REPAYMENT" else entry.type.paymentDirection()
     if (previous != null) {
-        val directionOrAccountChanged = entry.type != previous.type || entry.walletAccountId != previous.walletAccountId
+        val directionOrAccountChanged = savedType != previous.type || !sameAccount
         if (directionOrAccountChanged || entry.amountMinor < previous.amountMinor) {
             val refunded = ledgerDao().refundedAmountMinor(previous.id)
             if (refunded > 0L && directionOrAccountChanged) {
@@ -194,40 +204,35 @@ private suspend fun LedgerDatabase.saveLedgerEntry(
             throw PossibleDuplicateBillException(existing)
         }
     }
-    val account = entry.walletAccountId?.let { id ->
-        walletDao().findById(id) ?: run {
-            if (id != previous?.walletAccountId) throw WalletAccountUnavailableException()
-            null
-        }
-    }
-    val previousAccountName = previous?.takeIf { it.walletAccountId == entry.walletAccountId }
-        ?.walletAccountName
-    val category = entry.categoryId?.let { id ->
-        categoryDao().findById(id)?.takeIf { it.type == entry.type }
+    val categoryId = entry.categoryId.takeUnless { repayment }
+    val category = categoryId?.let { id ->
+        categoryDao().findById(id)?.takeIf { it.type == savedType }
             ?: throw LedgerCategoryUnavailableException()
     }
     val saved = entry.copy(
-        category = category?.name ?: entry.category,
+        type = savedType,
+        categoryId = categoryId,
+        category = if (repayment) "还款" else category?.name ?: entry.category,
         // Do not deduct migrated expenses from the starting credit the user enters.
-        tracksCredit = previous?.tracksCredit ?: (entry.source != "SIMULATED"),
+        tracksCredit = repayment || (previous?.tracksCredit ?: (entry.source != "SIMULATED")),
         // Only new postings and explicit account assignments enter the balance. A
         // same-account edit cannot tell us whether an old bill was reconciled by hand.
         tracksWalletBalance = entry.source != "SIMULATED" &&
-            (entry.type == "INCOME" || entry.type == "EXPENSE") && account?.isFundsAccount() == true &&
-            (previous == null || previous.tracksWalletBalance || previous.walletAccountId != entry.walletAccountId),
-        walletAccountName = account?.name ?: previousAccountName,
+            (savedType == "INCOME" || savedType == "EXPENSE") && account?.isFundsAccount() == true &&
+            (!sameAccount || previous?.tracksWalletBalance == true),
+        walletAccountName = account?.name ?: previous?.walletAccountName?.takeIf { sameAccount },
     )
 
-    val previousExpense = previous?.creditExpense() ?: 0L
-    val currentExpense = saved.creditExpense()
-    if (previous?.walletAccountId == saved.walletAccountId) {
-        changeAvailableCredit(account, Math.subtractExact(previousExpense, currentExpense))
+    val previousCreditDelta = previous?.creditDelta() ?: BigInteger.ZERO
+    val currentCreditDelta = saved.creditDelta()
+    if (sameAccount) {
+        changeAvailableCredit(account, currentCreditDelta - previousCreditDelta)
     } else {
-        if (previousExpense != 0L) {
+        if (previousCreditDelta.signum() != 0) {
             val previousAccount = previous?.walletAccountId?.let { walletDao().findById(it) }
-            changeAvailableCredit(previousAccount, previousExpense)
+            changeAvailableCredit(previousAccount, previousCreditDelta.negate())
         }
-        changeAvailableCredit(account, -currentExpense)
+        changeAvailableCredit(account, currentCreditDelta)
     }
 
     val previousWalletDelta = previous?.walletBalanceDelta() ?: BigInteger.ZERO
@@ -246,8 +251,14 @@ private suspend fun LedgerDatabase.saveLedgerEntry(
     return saved
 }
 
-private fun LedgerEntry.creditExpense(): Long =
-    if (tracksCredit && type == "EXPENSE" && walletAccountId != null) amountMinor else 0L
+private fun LedgerEntry.creditDelta(): BigInteger {
+    if (!tracksCredit || walletAccountId == null) return BigInteger.ZERO
+    return when (type) {
+        "EXPENSE" -> amountMinor.toBigInteger().negate()
+        "REPAYMENT" -> amountMinor.toBigInteger()
+        else -> BigInteger.ZERO
+    }
+}
 
 internal fun WalletAccount.isFundsAccount(): Boolean = WalletKinds.find(kind)?.group == WalletGroup.FUNDS
 
@@ -268,8 +279,13 @@ internal suspend fun LedgerDatabase.changeWalletBalance(account: WalletAccount?,
     check(walletDao().setBalance(account.id, updated.toLong()) == 1)
 }
 
-internal suspend fun LedgerDatabase.changeAvailableCredit(account: WalletAccount?, delta: Long) {
-    if (delta == 0L || account == null || WalletKinds.find(account.kind)?.group?.usesCreditLimit != true) return
+internal suspend fun LedgerDatabase.changeAvailableCredit(account: WalletAccount?, delta: Long) =
+    changeAvailableCredit(account, delta.toBigInteger())
+
+private suspend fun LedgerDatabase.changeAvailableCredit(account: WalletAccount?, delta: BigInteger) {
+    if (delta.signum() == 0 || account?.usesCreditLimit() != true) return
     val available = account.availableCreditMinor ?: throw CreditLimitNotConfiguredException()
-    check(walletDao().setAvailableCredit(account.id, Math.addExact(available, delta)) == 1)
+    val updated = available.toBigInteger() + delta
+    if (updated.bitLength() > 63) throw ArithmeticException("Available credit exceeds integer range")
+    check(walletDao().setAvailableCredit(account.id, updated.toLong()) == 1)
 }

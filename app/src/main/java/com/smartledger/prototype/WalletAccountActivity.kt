@@ -185,22 +185,24 @@ private fun AccountActivityRow(
 ) {
     val transfer = entry.type == "TRANSFER"
     val outgoing = transfer && entry.walletAccountId == accountId
-    val income = if (transfer) !outgoing else entry.type == "INCOME"
+    val repayment = entry.isCreditRepayment
+    val creditsAccount = if (transfer) !outgoing else entry.type == "INCOME" || repayment
     val refund = entry.refundOfEntryId != null || entry.eventKind == "REFUND"
     val category = categoryForEntry(categories, entry)
     val categoryName = category?.name ?: entry.category.ifBlank { "未分类" }
     val direction = when {
         transfer -> if (outgoing) "账户转出" else "账户转入"
-        refund -> if (income) "收到退款" else "退还款项"
-        income -> "收入"
+        refund -> if (creditsAccount) "收到退款" else "退还款项"
+        repayment -> "还款"
+        creditsAccount -> "收入"
         else -> "支出"
     }
     val counterpart = if (outgoing) entry.transferToAccountName else entry.walletAccountName
     val title = if (transfer) counterpart?.takeIf(String::isNotBlank)?.let { "$direction · $it" } ?: direction
-        else entry.merchant.ifBlank { if (refund) direction else categoryName }
+        else entry.merchant.ifBlank { if (refund || repayment) direction else categoryName }
     val value = BigInteger.valueOf(entry.amountMinor).abs()
     val number = formatWalletAmount(value).removePrefix("¥")
-    val sign = if (income) "+" else "−"
+    val sign = if (creditsAccount) "+" else "−"
     val currency = if (entry.currency == "CNY") "¥" else "${entry.currency} "
     val clock = remember(entry.paidAtMillis, zone) { Instant.ofEpochMilli(entry.paidAtMillis).atZone(zone).format(accountActivityClock) }
     Surface(
@@ -212,11 +214,11 @@ private fun AccountActivityRow(
     ) {
         Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            CategoryGlyph(if (transfer) "transfer" else category?.icon ?: if (refund) "bill" else "other", Modifier.size(24.dp))
+            CategoryGlyph(if (transfer || repayment) "transfer" else category?.icon ?: if (refund) "bill" else "other", Modifier.size(24.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(listOf(clock, direction, categoryName.takeUnless { transfer }.orEmpty(), entry.channel)
+                Text(listOf(clock, direction, categoryName.takeUnless { transfer || repayment }.orEmpty(), entry.channel)
                     .filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (entry.source == "SIMULATED") Text("测试账单 · 不调整余额或额度",
@@ -226,7 +228,7 @@ private fun AccountActivityRow(
             }
             Text("$sign$currency$number", modifier = Modifier.widthIn(max = 155.dp),
                 style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, textAlign = TextAlign.End,
-                color = if (income) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface)
+                color = if (creditsAccount) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface)
         }
     }
 }

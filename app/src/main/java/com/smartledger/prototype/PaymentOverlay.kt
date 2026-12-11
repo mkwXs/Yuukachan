@@ -515,10 +515,28 @@ object PaymentOverlay {
             catalog.firstOrNull { it.type == forDirection && it.id == categorySelections[forDirection] }
                 ?: chooseLedgerCategory(catalog, forDirection, candidate.merchant, candidate.eventKind)
 
+        fun recordsRepayment() = direction?.let {
+            isCreditRepayment(it, walletPicker.selectedAccount, candidate.simulated)
+        } == true
+
         fun renderDirectionAndCategories() {
-            directionOptions.forEach { (value, option) -> styleChoice(option, value == direction) }
+            directionOptions.forEach { (value, option) ->
+                if (value == "INCOME") {
+                    option.text = if (isCreditRepayment(value, walletPicker.selectedAccount, candidate.simulated)) "还款" else "收入"
+                }
+                styleChoice(option, value == direction)
+            }
             categoryRow.removeAllViews()
             categoryButtons.clear()
+            if (recordsRepayment()) {
+                categoryTitle.text = "还款"
+                categoryTitle.contentDescription = "还款"
+                categorySearchButton.visibility = View.GONE
+                categoryStatus.text = "恢复可用额度"
+                categoryStatus.visibility = View.VISIBLE
+                categoryViewport.visibility = View.GONE
+                return
+            }
             val activeDirection = direction
             val catalog = categoryCatalog
             val query = categorySearch.text.toString().categoryNameKey()
@@ -703,6 +721,10 @@ object PaymentOverlay {
                 closeEditor()
                 true
             }
+        }
+        walletPicker.onAccountChanged = {
+            if (recordsRepayment() && editingField === categorySearch) closeEditor()
+            renderDirectionAndCategories()
         }
         directionOptions.forEach { (value, option) ->
             option.setOnClickListener {
@@ -995,21 +1017,23 @@ object PaymentOverlay {
                 showError("正在加载钱包账户，请稍候。")
                 return@setOnClickListener
             }
-            val catalog = categoryCatalog
-            if (catalog == null) {
-                showError(if (categoryLoadFailed) "无法加载分类，请打开应用处理。" else "正在加载分类，请稍候。")
-                return@setOnClickListener
-            }
-            val category = selectedCategory(chosenDirection, catalog)
-            if (category == null) {
-                showError("请先在应用内添加该收支方向的分类。")
-                return@setOnClickListener
+            val repayment = recordsRepayment()
+            val category = if (repayment) null else {
+                val catalog = categoryCatalog
+                if (catalog == null) {
+                    showError(if (categoryLoadFailed) "无法加载分类，请打开应用处理。" else "正在加载分类，请稍候。")
+                    return@setOnClickListener
+                }
+                selectedCategory(chosenDirection, catalog) ?: run {
+                    showError("请先在应用内添加该收支方向的分类。")
+                    return@setOnClickListener
+                }
             }
             val selectedWallet = walletPicker.selectedAccount
             val entry = LedgerEntry(
                 id = UUID.randomUUID().toString(),
                 amountMinor = chosenAmount,
-                category = category.name,
+                category = category?.name ?: "还款",
                 merchant = detailsForSave.merchant,
                 note = note.text.toString().trim(),
                 paidAtMillis = detailsForSave.paidAtMillis,
@@ -1019,7 +1043,7 @@ object PaymentOverlay {
                 walletAccountName = selectedWallet?.name,
                 type = chosenDirection,
                 eventKind = detailsForSave.eventKind,
-                categoryId = category.id,
+                categoryId = category?.id,
             )
             val acknowledged = acknowledgedDuplicateId
             duplicateJob?.cancel()
@@ -1199,8 +1223,10 @@ object PaymentOverlay {
         private var selectionRemoved = false
         private var isExpanded = false
         private var selectionAllowed = true
+        private var renderedAccountId: String? = null
 
         val selectedAccount: WalletAccount? get() = accounts.firstOrNull { it.id == selectedId }
+        var onAccountChanged: (() -> Unit)? = null
         val waitingForSuggestedAccount: Boolean
             get() = candidate.walletSuggestionHint() != null && !hasLoadedAccounts && !hasUserChoice && !loadFailed
 
@@ -1291,6 +1317,10 @@ object PaymentOverlay {
 
         private fun render() {
             val current = selectedAccount
+            if (renderedAccountId != current?.id) {
+                renderedAccountId = current?.id
+                onAccountChanged?.invoke()
+            }
             val currentName = current?.name ?: "不关联账户"
             val currentAmount = current?.let(::walletPickerBalance)
             val action = if (isExpanded) "收起" else "选账户"

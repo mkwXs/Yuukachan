@@ -26,6 +26,31 @@ internal object WalletKinds {
     fun find(code: String): WalletKind? = values.firstOrNull { it.code == code }
 }
 
+internal fun WalletAccount.usesCreditLimit(): Boolean =
+    WalletKinds.find(kind)?.group?.usesCreditLimit == true
+
+internal val LedgerEntry.isCreditRepayment: Boolean get() = type == "REPAYMENT"
+
+internal fun String.paymentDirection(): String = if (this == "REPAYMENT") "INCOME" else this
+
+internal fun isCreditRepayment(direction: String, account: WalletAccount?, simulated: Boolean): Boolean =
+    direction.paymentDirection() == "INCOME" && account?.usesCreditLimit() == true && !simulated
+
+internal fun shouldRecordCreditRepayment(
+    direction: String,
+    accountId: String?,
+    account: WalletAccount?,
+    simulated: Boolean,
+    previous: LedgerEntry?,
+): Boolean {
+    if (accountId != null && accountId == previous?.walletAccountId) {
+        // A legacy income entry may already be covered by a manual credit adjustment.
+        if (previous.type == "INCOME") return false
+        if (previous.isCreditRepayment && account == null) return direction.paymentDirection() == "INCOME" && !simulated
+    }
+    return isCreditRepayment(direction, account, simulated)
+}
+
 internal data class WalletTotals(
     val assets: BigInteger,
     val creditCardsAvailable: BigInteger,

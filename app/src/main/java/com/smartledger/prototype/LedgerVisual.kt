@@ -23,7 +23,7 @@ internal object LedgerVisual {
 private val duplicateTime = DateTimeFormatter.ofPattern("MM-dd HH:mm", Locale.ROOT)
 
 internal fun possibleDuplicateSummary(entry: LedgerEntry): String {
-    val type = when (entry.eventKind) {
+    val type = if (entry.isCreditRepayment) "还款" else when (entry.eventKind) {
         "TRANSFER" -> "转账"
         "RED_PACKET" -> "红包"
         else -> if (entry.type == "INCOME") "收入" else "支出"

@@ -26,10 +26,11 @@ internal fun selectPossibleDuplicate(query: SimilarBillQuery, entries: Iterable<
     val channel = normalizedChannel(query.channel)
     val merchant = normalizedMerchant(query.merchant)
     return entries.asSequence().mapNotNull { entry ->
+        val direction = entry.type.paymentDirection()
         if (entry.id == query.excludedId || entry.amountMinor != query.amountMinor ||
             entry.currency != query.currency || entry.paidAtMillis <= 0 ||
-            (entry.type != "EXPENSE" && entry.type != "INCOME") ||
-            (query.type != "UNKNOWN" && entry.type != query.type) ||
+            (direction != "EXPENSE" && direction != "INCOME") ||
+            (query.type != "UNKNOWN" && direction != query.type) ||
             (entry.source == "SIMULATED") != (query.source == "SIMULATED")
         ) return@mapNotNull null
 
